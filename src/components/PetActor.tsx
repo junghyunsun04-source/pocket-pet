@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { PetActionType, PetAnimDriver, PetCommand, PetProfile, PetTransform } from '../types/pet';
-import { DEFAULT_PET_TRANSFORM, createAnimDriver } from '../types/pet';
+import { DEFAULT_PET_TRANSFORM, PET_SCALE_MAX, PET_SCALE_MIN, createAnimDriver } from '../types/pet';
+import { petRegistry } from '../lib/petRegistry';
 import { clampToArea, usePetGestures, wrapAngle, type PetGestureHandlers } from '../hooks/usePetGestures';
 import { sound } from '../utils/sound';
 import { PetModel } from './PetModel';
@@ -42,6 +43,13 @@ export interface PetActorProps {
   onActionComplete?: (type: PetActionType) => void;
   /** 간식/놀이 연출 중 여부 */
   onBusyChange?: (busy: boolean) => void;
+  /**
+   * 월드 단위 배율. 일반 모드 1, 실제 공간 AR(WebXR, 미터 단위)에서는 0.32
+   * → 펫·간식·장난감·파티클·물리 속도가 모두 이 배율로 줄어듦
+   */
+  unit?: number;
+  /** true 면 펫을 숨기고 조작도 잠금 (AR 에서 바닥을 찾기 전) */
+  hidden?: boolean;
 }
 
 type FeedPhase = 'fly' | 'settle' | 'hop' | 'chew' | 'happy';
@@ -65,6 +73,8 @@ export function PetActor({
   onWakeByTouch,
   onActionComplete,
   onBusyChange,
+  unit = 1,
+  hidden = false,
 }: PetActorProps) {
   const gl = useThree((s) => s.gl);
   const camera = useThree((s) => s.camera);
@@ -77,9 +87,18 @@ export function PetActor({
   const particles = useRef<ParticleApi>(null);
   const driver = useRef<PetAnimDriver>(createAnimDriver());
 
-  const target = useRef<PetTransform>({ ...DEFAULT_PET_TRANSFORM });
-  const current = useRef<PetTransform & { lift: number; hop: number }>({ ...DEFAULT_PET_TRANSFORM, lift: 0, hop: 0 });
+  const defaultTransform = (): PetTransform => ({ ...DEFAULT_PET_TRANSFORM, scale: unit });
+  const target = useRef<PetTransform>(defaultTransform());
+  const current = useRef<PetTransform & { lift: number; hop: number }>({ ...defaultTransform(), lift: 0, hop: 0 });
   const busyRef = useRef(false);
+  /** 제스처 잠금 = 연출 중이거나 숨김 상태 */
+  const lockRef = useRef(false);
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
+  lockRef.current = busyRef.current || hidden;
+  const scaleRange = useRef<[number, number]>([PET_SCALE_MIN * unit, PET_SCALE_MAX * unit]);
+  /** 속도·충격량 배율 (작은 세계일수록 조금 느리게) */
+  const k = Math.sqrt(unit);
   const [lifted, setLifted] = useState(false);
   const liftedRef = useRef(false);
 
@@ -241,7 +260,16 @@ export function PetActor({
   });
   // species 는 펫이 바뀌면 AR 씬이 새로 마운트되므로 최초 값으로 충분
 
-  usePetGestures({ gl, camera, petRef, target, busyRef, handlers });
+  usePetGestures({ gl, camera, petRef, target, busyRef: lockRef, handlers, scaleRange });
+
+  /* ---------- 외부(USDZ 내보내기 등)에서 펫 오브젝트를 참조할 수 있게 등록 ---------- */
+  useEffect(() => {
+    const obj = petRef.current;
+    petRegistry.object = obj;
+    return () => {
+      if (petRegistry.object === obj) petRegistry.object = null;
+    };
+  }, []);
 
   /* ---------- 위치 초기화 ---------- */
   const firstReset = useRef(true);
@@ -251,7 +279,7 @@ export function PetActor({
       return;
     }
     abortBehavior();
-    target.current = { ...DEFAULT_PET_TRANSFORM };
+    target.current = defaultTransform();
   }, [resetSignal]);
 
   /* ---------- 깨어날 때 리액션 ---------- */
@@ -286,7 +314,7 @@ export function PetActor({
     if (toCam.lengthSq() < 1e-6) toCam.set(0, 0, 1);
     toCam.normalize();
     const landed = clampToArea(c.x + toCam.x * 0.62 * c.scale, c.z + toCam.z * 0.62 * c.scale, 2.3);
-    tr.land.set(landed.x, TREAT_REST_Y, landed.z);
+    tr.land.set(landed.x, TREAT_REST_Y * unit, landed.z);
 
     // 포물선 초기 속도: land = start + v0*T + 0.5*g*T²
     tr.v0
@@ -312,7 +340,7 @@ export function PetActor({
   const startPlay = () => {
     const s = sim.current;
     const toy = s.toy;
-    const r = TOY_RADIUS[species];
+    const r = TOY_RADIUS[species] * unit;
 
     // 화면 왼쪽/오른쪽 바깥에서 통통 튀며 굴러 들어와 펫 앞을 가로지르도록
     // (휴대폰 세로 화면에서도 놀이가 화면 밖으로 벗어나지 않게 화면 좌표 기준으로 위치 결정)
@@ -320,8 +348,8 @@ export function PetActor({
     const start = groundFromScreen(dir * 1.15, -0.12, tmp.v1);
     const destPoint = groundFromScreen(-dir * 0.4, -0.2, tmp.v2);
     const dest = clampToArea(destPoint.x, destPoint.z, 2.2);
-    toy.pos.set(start.x, r + 0.45, start.z);
-    toy.vel.set((dest.x - toy.pos.x) * 1.2, 1.4, (dest.z - toy.pos.z) * 1.2);
+    toy.pos.set(start.x, r + 0.45 * unit, start.z);
+    toy.vel.set((dest.x - toy.pos.x) * 1.2, 1.4 * k, (dest.z - toy.pos.z) * 1.2);
     toy.quat.identity();
     toy.active = true;
     toy.fading = false;
@@ -361,6 +389,7 @@ export function PetActor({
     const tg = target.current;
     const b = s.behavior;
     const damp = THREE.MathUtils.damp;
+    lockRef.current = busyRef.current || hiddenRef.current;
 
     /* ---------- 기본 표정 (idle) ---------- */
     const petting = t < s.pettingUntil;
@@ -409,7 +438,7 @@ export function PetActor({
           if (b.t >= TREAT_FLIGHT) {
             tr.pos.copy(tr.land);
             tr.vel.copy(tr.v0).multiplyScalar(0.12);
-            tr.vel.y = 0.9;
+            tr.vel.y = 0.9 * k;
             sound.bounce(0.55);
             b.phase = 'settle';
             b.t = 0;
@@ -419,8 +448,8 @@ export function PetActor({
         case 'settle': {
           tr.vel.y -= 9.8 * dt;
           tr.pos.addScaledVector(tr.vel, dt);
-          if (tr.pos.y <= TREAT_REST_Y) {
-            tr.pos.y = TREAT_REST_Y;
+          if (tr.pos.y <= TREAT_REST_Y * unit) {
+            tr.pos.y = TREAT_REST_Y * unit;
             tr.vel.y = Math.abs(tr.vel.y) > 0.4 ? -tr.vel.y * 0.3 : 0;
             tr.vel.x *= 0.6;
             tr.vel.z *= 0.6;
@@ -477,7 +506,7 @@ export function PetActor({
             b.nom += 1;
             sound.nom();
             tr.scale = 1 - b.nom / nomTimes.length;
-            particles.current?.emit('sparkle', tmp.v1.copy(tr.pos).setY(0.08), 2);
+            particles.current?.emit('sparkle', tmp.v1.copy(tr.pos).setY(0.08 * unit), 2);
           }
           if (b.t >= 1.45) {
             tr.active = false;
@@ -509,7 +538,7 @@ export function PetActor({
     const toy = s.toy;
     if (b.kind === 'play') {
       b.t += dt;
-      const r = TOY_RADIUS[species];
+      const r = TOY_RADIUS[species] * unit;
       switch (b.phase) {
         case 'watch': {
           d.lookYaw = relativeYaw(toy.pos.x, toy.pos.z);
@@ -531,14 +560,14 @@ export function PetActor({
           faceTowards(toy.pos.x, toy.pos.z);
           d.lookYaw = 0;
           if (dist > reach + 0.02) {
-            const speed = Math.max(1.3, 1.75 * c.scale);
+            const speed = Math.max(1.3 * unit, 1.75 * c.scale);
             const step = Math.min(speed * dt, dist - reach);
             const next = clampToArea(tg.x + (dx / dist) * step, tg.z + (dz / dist) * step);
             tg.x = next.x;
             tg.z = next.z;
           }
           const close = dist <= reach + 0.06;
-          if ((close && toySpeed < 1.6 && toy.pos.y < r + 0.15) || b.chaseTime > 7) {
+          if ((close && toySpeed < 1.6 * k && toy.pos.y < r + 0.15 * unit) || b.chaseTime > 7) {
             b.phase = 'boop';
             b.t = 0;
             b.booped = false;
@@ -555,7 +584,7 @@ export function PetActor({
             b.round += 1;
             const facing = target.current.rotationY;
             const sideKick = (Math.random() - 0.5) * 0.9;
-            toy.vel.set(Math.sin(facing + sideKick) * 1.9, 1.7, Math.cos(facing + sideKick) * 1.9);
+            toy.vel.set(Math.sin(facing + sideKick) * 1.9 * k, 1.7 * k, Math.cos(facing + sideKick) * 1.9 * k);
             sound.boop();
             particles.current?.emit('sparkle', tmp.v1.copy(toy.pos), 6);
           }
@@ -595,15 +624,15 @@ export function PetActor({
 
     /* ---------- 장난감 물리 (통통 튀고 굴러가기) ---------- */
     if (toy.active) {
-      const r = TOY_RADIUS[species];
+      const r = TOY_RADIUS[species] * unit;
       toy.vel.y += TOY_GRAVITY * dt;
       toy.pos.addScaledVector(toy.vel, dt);
 
       const onGround = toy.pos.y <= r + 0.0005;
       if (toy.pos.y < r) {
         toy.pos.y = r;
-        if (toy.vel.y < -0.55) {
-          sound.bounce(Math.min(1, -toy.vel.y / 4.5));
+        if (toy.vel.y < -0.55 * k) {
+          sound.bounce(Math.min(1, -toy.vel.y / (4.5 * k)));
           toy.vel.y = -toy.vel.y * TOY_RESTITUTION;
         } else {
           toy.vel.y = 0;
@@ -665,7 +694,7 @@ export function PetActor({
       if (toy.active) {
         toyMesh.position.copy(toy.pos);
         toyMesh.quaternion.copy(toy.quat);
-        toyMesh.scale.setScalar(Math.max(0.0001, toy.scale));
+        toyMesh.scale.setScalar(Math.max(0.0001, toy.scale * unit));
       }
     }
 
@@ -676,7 +705,7 @@ export function PetActor({
         treatMesh.position.copy(tr.pos);
         treatMesh.rotation.copy(tr.spin);
         // 한 입 먹을 때마다 작아지다가 다 먹으면 사라짐
-        treatMesh.scale.setScalar(tr.scale > 0 ? 0.3 + 0.7 * tr.scale : 0.0001);
+        treatMesh.scale.setScalar(tr.scale > 0 ? (0.3 + 0.7 * tr.scale) * unit : 0.0001);
       }
     }
 
@@ -697,12 +726,12 @@ export function PetActor({
 
   return (
     <>
-      <group ref={petRef}>
+      <group ref={petRef} visible={!hidden}>
         <PetModel species={species} glbUrl={profile.glbUrl} lifted={lifted} driver={driver} />
       </group>
       <Treat3D ref={treatRef} species={species} />
       <Toy3D ref={toyRef} species={species} />
-      <Particles ref={particles} />
+      <Particles ref={particles} unit={unit} />
     </>
   );
 }

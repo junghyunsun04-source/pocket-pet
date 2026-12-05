@@ -1,15 +1,16 @@
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { ContactShadows } from '@react-three/drei';
 import * as THREE from 'three';
 import type { PetActionType, PetCommand, PetProfile, SceneMode } from '../types/pet';
 import { orientationState } from '../lib/orientation';
+import { REAL_WORLD_UNIT } from '../lib/realAR';
 import { PetActor } from './PetActor';
 import { PetEnvironment } from './PetEnvironment';
 import { StudioBackground } from './StudioBackground';
 
 /* =====================================================================
- * 카메라 기본 배치
+ * 카메라 기본 배치 (일반 모드)
  *  - 휴대폰을 들고 바닥을 비스듬히 내려다보는 시점과 비슷하게 맞춤
  *  - y = 0 평면이 화면 아래쪽에 깔리므로, 카메라 영상 속 바닥 위에 펫이 서 있는 느낌
  * ===================================================================== */
@@ -25,6 +26,14 @@ export interface ARSceneProps {
   /** HUD 의 간식/놀기 버튼 명령 */
   command: PetCommand | null;
   isSleeping: boolean;
+  /** 실제 공간 AR(WebXR) 세션. 있으면 바닥·책상 인식 모드로 전환 */
+  xrSession?: XRSession | null;
+  /** 값이 바뀔 때마다 실제 공간 AR 에서 펫을 다시 놓을 곳을 찾음 */
+  xrReplaceSignal?: number;
+  /** 실제 공간 AR 에서 펫을 바닥/책상에 놓았는지 */
+  onXRPlacedChange?: (placed: boolean) => void;
+  /** 놓을 수 있는 실제 면(바닥·책상)을 찾았는지 — 안내 문구용 */
+  onXRSurfaceFound?: (found: boolean) => void;
   /** 사용자가 처음 화면을 조작했을 때 (제스처 안내 숨기기 등) */
   onInteract?: () => void;
   onPetStroke?: (firstInGesture: boolean) => void;
@@ -51,7 +60,7 @@ function SceneLights() {
 }
 
 /* =====================================================================
- * 자이로 패럴랙스 카메라 리그
+ * 자이로 패럴랙스 카메라 리그 (일반 모드 전용)
  *  - 기기를 기울이면 타깃(펫)을 중심으로 카메라가 아주 살짝 공전 → 입체감
  * ===================================================================== */
 function ParallaxRig() {
@@ -64,6 +73,16 @@ function ParallaxRig() {
   const current = useRef({ yaw: 0, pitch: 0 });
   const tmpSpherical = useMemo(() => new THREE.Spherical(), []);
   const tmpVec = useMemo(() => new THREE.Vector3(), []);
+
+  useEffect(() => {
+    // 실제 공간 AR 에서 돌아왔을 때 원래 시점·화각으로 복구
+    const cam = camera as THREE.PerspectiveCamera;
+    if (cam.isPerspectiveCamera) {
+      cam.fov = CAMERA_FOV;
+      cam.aspect = size.width / Math.max(1, size.height);
+      cam.updateProjectionMatrix();
+    }
+  }, [camera, size]);
 
   useFrame((_, delta) => {
     const dt = Math.min(delta, 0.1);
@@ -93,6 +112,171 @@ function ParallaxRig() {
 }
 
 /* =====================================================================
+ * 실제 공간 AR (WebXR hit-test) 매니저
+ *  1) 화면 중앙이 가리키는 실제 바닥·책상 면을 ARCore 가 인식 → 동그란 조준점 표시
+ *  2) 화면을 탭하면 그 지점을 씬의 원점(0,0,0)으로 삼도록 XR 기준 공간을 옮김
+ *     (펫·그림자·간식·장난감 로직은 원점 기준 그대로 → 실제 면 위에 붙어서 동작)
+ *  3) 원점의 +Z 축이 사용자 쪽을 보게 회전 → 펫이 나를 바라보며 등장
+ * ===================================================================== */
+const RETICLE_RING = new THREE.RingGeometry(0.055, 0.075, 40).rotateX(-Math.PI / 2);
+const RETICLE_DOT = new THREE.CircleGeometry(0.012, 20).rotateX(-Math.PI / 2);
+
+function XRPlacementManager({
+  session,
+  replaceSignal,
+  onPlacedChange,
+  onSurfaceFound,
+}: {
+  session: XRSession;
+  replaceSignal: number;
+  onPlacedChange: (placed: boolean) => void;
+  onSurfaceFound?: (found: boolean) => void;
+}) {
+  const gl = useThree((s) => s.gl);
+  const reticleRef = useRef<THREE.Group>(null);
+  const state = useRef({
+    base: null as XRReferenceSpace | null,
+    hitSource: null as XRHitTestSource | null,
+    placed: false,
+    wantPlace: false,
+    found: false,
+    lastHit: null as XRPose | null,
+  });
+  const callbacks = useRef({ onPlacedChange, onSurfaceFound });
+  callbacks.current = { onPlacedChange, onSurfaceFound };
+
+  // 세션 연결 + hit-test 준비
+  useEffect(() => {
+    let cancelled = false;
+    const st = state.current;
+    st.placed = false;
+    st.found = false;
+
+    const setup = async () => {
+      gl.xr.enabled = true;
+      gl.xr.setReferenceSpaceType('local');
+      await gl.xr.setSession(session);
+      if (cancelled) return;
+      st.base = gl.xr.getReferenceSpace();
+      try {
+        const viewer = await session.requestReferenceSpace('viewer');
+        const source = await session.requestHitTestSource?.({ space: viewer });
+        if (cancelled) {
+          source?.cancel();
+          return;
+        }
+        st.hitSource = source ?? null;
+      } catch {
+        st.hitSource = null;
+      }
+    };
+    void setup();
+
+    const onSelect = () => {
+      if (!st.placed) st.wantPlace = true;
+    };
+    const onEnd = () => {
+      st.hitSource = null;
+      st.base = null;
+      gl.xr.enabled = false;
+    };
+    session.addEventListener('select', onSelect);
+    session.addEventListener('end', onEnd);
+
+    return () => {
+      cancelled = true;
+      session.removeEventListener('select', onSelect);
+      session.removeEventListener('end', onEnd);
+      try {
+        st.hitSource?.cancel();
+      } catch {
+        /* 이미 종료됨 */
+      }
+      st.hitSource = null;
+    };
+  }, [gl, session]);
+
+  // "다시 놓기": 기준 공간을 원래대로 되돌리고 바닥 찾기부터 다시
+  const firstSignal = useRef(true);
+  useEffect(() => {
+    if (firstSignal.current) {
+      firstSignal.current = false;
+      return;
+    }
+    const st = state.current;
+    if (st.base) gl.xr.setReferenceSpace(st.base);
+    st.placed = false;
+    st.wantPlace = false;
+    callbacks.current.onPlacedChange(false);
+  }, [gl, replaceSignal]);
+
+  useFrame((_, __, frame?: XRFrame) => {
+    const st = state.current;
+    const reticle = reticleRef.current;
+    if (!frame || !st.base || !st.hitSource || !reticle) return;
+
+    if (st.placed) {
+      reticle.visible = false;
+      return;
+    }
+
+    const results = frame.getHitTestResults(st.hitSource);
+    const found = results.length > 0;
+    if (found !== st.found) {
+      st.found = found;
+      callbacks.current.onSurfaceFound?.(found);
+    }
+
+    if (found) {
+      const pose = results[0].getPose(st.base);
+      if (pose) {
+        st.lastHit = pose;
+        reticle.visible = true;
+        reticle.matrix.fromArray(pose.transform.matrix);
+        reticle.matrixWorldNeedsUpdate = true;
+      }
+    } else {
+      reticle.visible = false;
+    }
+
+    if (st.wantPlace) {
+      st.wantPlace = false;
+      const hit = st.lastHit;
+      const viewer = frame.getViewerPose(st.base);
+      if (!hit || !found || !viewer) return;
+
+      const p = hit.transform.position;
+      const cam = viewer.transform.position;
+      // 새 원점의 +Z 가 사용자(카메라) 쪽을 향하도록 Y축 회전
+      const yaw = Math.atan2(cam.x - p.x, cam.z - p.z);
+      const offset = st.base.getOffsetReferenceSpace(
+        new XRRigidTransform({ x: p.x, y: p.y, z: p.z }, { x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) }),
+      );
+      gl.xr.setReferenceSpace(offset);
+      st.placed = true;
+      reticle.visible = false;
+      callbacks.current.onPlacedChange(true);
+      try {
+        navigator.vibrate?.(15);
+      } catch {
+        /* 진동 미지원 */
+      }
+    }
+  });
+
+  return (
+    <group ref={reticleRef} matrixAutoUpdate={false} visible={false}>
+      <mesh geometry={RETICLE_RING} renderOrder={20}>
+        <meshBasicMaterial color="#FFFFFF" transparent opacity={0.92} depthTest={false} toneMapped={false} />
+      </mesh>
+      <mesh geometry={RETICLE_DOT} renderOrder={20}>
+        <meshBasicMaterial color="#FF8E7A" transparent opacity={0.95} depthTest={false} toneMapped={false} />
+      </mesh>
+    </group>
+  );
+}
+
+/* =====================================================================
  * AR 씬 (Canvas)
  * ===================================================================== */
 export function ARScene({
@@ -101,17 +285,37 @@ export function ARScene({
   resetSignal,
   command,
   isSleeping,
+  xrSession = null,
+  xrReplaceSignal = 0,
+  onXRPlacedChange,
+  onXRSurfaceFound,
   onInteract,
   onPetStroke,
   onWakeByTouch,
   onActionComplete,
   onBusyChange,
 }: ARSceneProps) {
+  const inXR = Boolean(xrSession);
+  const [xrPlaced, setXrPlaced] = useState(false);
+
+  useEffect(() => {
+    if (!inXR) setXrPlaced(false);
+  }, [inXR]);
+
+  const handlePlaced = (placed: boolean) => {
+    setXrPlaced(placed);
+    onXRPlacedChange?.(placed);
+  };
+
+  const unit = inXR ? REAL_WORLD_UNIT : 1;
+
   return (
     <div className="absolute inset-0 touch-none" style={{ touchAction: 'none' }}>
       <Canvas
         className="touch-none"
-        style={{ touchAction: 'none' }}
+        // 실제 공간 AR 중에는 3D 가 카메라 화면 위에 직접 합성되므로,
+        // 캔버스 자체는 투명하게 두고 터치 입력만 받음
+        style={{ touchAction: 'none', opacity: inXR ? 0 : 1 }}
         gl={{
           alpha: true,
           antialias: true,
@@ -120,7 +324,7 @@ export function ARScene({
           toneMappingExposure: 1.15,
         }}
         dpr={[1, 2]}
-        camera={{ position: CAMERA_POSITION, fov: CAMERA_FOV, near: 0.05, far: 80 }}
+        camera={{ position: CAMERA_POSITION, fov: CAMERA_FOV, near: 0.02, far: 80 }}
         onCreated={({ gl, camera }) => {
           // 카메라 모드에서 뒤의 <video>가 비쳐 보이도록 완전 투명하게 클리어
           gl.setClearColor(0x000000, 0);
@@ -131,16 +335,20 @@ export function ARScene({
       >
         <SceneLights />
 
-        {mode === 'studio' && <StudioBackground />}
+        {mode === 'studio' && !inXR && <StudioBackground />}
 
         {/* PBR 반사광 (apartment 프리셋, 로딩 실패 시 대체 환경맵으로 자동 전환) */}
         <PetEnvironment />
 
         <PetActor
+          // 일반 모드 ↔ 실제 공간 AR 전환 시 크기 단위가 달라지므로 새로 마운트
+          key={inXR ? 'xr' : 'screen'}
           profile={profile}
           resetSignal={resetSignal}
           command={command}
           isSleeping={isSleeping}
+          unit={unit}
+          hidden={inXR && !xrPlaced}
           onInteract={onInteract}
           onPetStroke={onPetStroke}
           onWakeByTouch={onWakeByTouch}
@@ -149,13 +357,33 @@ export function ARScene({
         />
 
         {/*
-          접지 그림자: 원점에 고정된 6×6 영역이 펫 이동 반경(PET_MOVE_RADIUS) 전체를 덮음.
+          접지 그림자: 원점에 고정된 영역이 펫 이동 반경 전체를 덮음.
           ⚠️ ContactShadows 를 움직이는 부모 그룹에 넣으면 그림자 투영이 어긋나므로 고정 배치.
-          간식·장난감 그림자도 함께 찍혀 바닥에 붙어 있는 느낌을 줌.
+          실제 공간 AR 에서는 "원점 = 탭한 바닥/책상 지점" 이므로 실제 면 위에 그림자가 생김.
         */}
-        <ContactShadows position={[0, 0, 0]} opacity={0.55} scale={6} blur={2.2} far={3} resolution={512} color="#2B1D22" />
+        {(!inXR || xrPlaced) && (
+          <ContactShadows
+            key={inXR ? 'xr-shadow' : 'screen-shadow'}
+            position={[0, 0, 0]}
+            opacity={inXR ? 0.6 : 0.55}
+            scale={inXR ? 4 : 6}
+            blur={inXR ? 2.6 : 2.2}
+            far={inXR ? 1 : 3}
+            resolution={inXR ? 1024 : 512}
+            color="#2B1D22"
+          />
+        )}
 
-        <ParallaxRig />
+        {xrSession ? (
+          <XRPlacementManager
+            session={xrSession}
+            replaceSignal={xrReplaceSignal}
+            onPlacedChange={handlePlaced}
+            onSurfaceFound={onXRSurfaceFound}
+          />
+        ) : (
+          <ParallaxRig />
+        )}
       </Canvas>
     </div>
   );

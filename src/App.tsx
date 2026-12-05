@@ -4,6 +4,8 @@ import { ACTION_EFFECTS } from './types/pet';
 import { clearPetProfile, loadPetProfile, savePetProfile } from './lib/storage';
 import { requestOrientationPermission, startOrientationTracking } from './lib/orientation';
 import { josa } from './lib/josa';
+import { petRegistry } from './lib/petRegistry';
+import { detectRealAR, exportPetUsdz, openQuickLook, requestXRSession, type RealARSupport } from './lib/realAR';
 import { useCameraStream } from './hooks/useCameraStream';
 import { usePetState } from './hooks/usePetState';
 import { sound, useSoundMuted } from './utils/sound';
@@ -39,10 +41,22 @@ export default function App() {
   const [flashKey, setFlashKey] = useState(0);
   const [confirmChangePet, setConfirmChangePet] = useState(false);
 
+  /* ---------- 실제 공간 인식 AR ---------- */
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [realAR, setRealAR] = useState<RealARSupport>('none');
+  const [xrSession, setXrSession] = useState<XRSession | null>(null);
+  const [xrPlaced, setXrPlaced] = useState(false);
+  const [xrSurfaceFound, setXrSurfaceFound] = useState(false);
+  const [xrReplaceSignal, setXrReplaceSignal] = useState(0);
+  const [realARPreparing, setRealARPreparing] = useState(false);
+  const usdzCache = useRef<{ key: string; url: string } | null>(null);
+  const resumeCameraAfterAR = useRef(false);
+
   const camera = useCameraStream();
   const pet = usePetState(profile);
   const muted = useSoundMuted();
   const mode: SceneMode = camera.status === 'active' && camera.stream ? 'camera' : 'studio';
+  const inXR = xrSession !== null;
 
   const profileRef = useRef(profile);
   profileRef.current = profile;
@@ -70,6 +84,50 @@ export default function App() {
     window.addEventListener('pointerdown', resume, { passive: true });
     return () => window.removeEventListener('pointerdown', resume);
   }, []);
+
+  /* ---------- 이 기기가 지원하는 "실제 공간 인식" 방식 확인 ---------- */
+  useEffect(() => {
+    let alive = true;
+    void detectRealAR().then((support) => {
+      if (alive) setRealAR(support);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  /* ---------- 아이폰: AR Quick Look 용 USDZ 를 미리 만들어 둠 (버튼 누르면 즉시 열리도록) ---------- */
+  const usdzKey = profile ? `${profile.id}:${profile.species}` : '';
+  useEffect(() => {
+    if (realAR !== 'quicklook' || phase !== 'main' || !usdzKey) return undefined;
+    if (usdzCache.current?.key === usdzKey) return undefined;
+    const id = window.setTimeout(() => {
+      const obj = petRegistry.object;
+      if (!obj) return;
+      void exportPetUsdz(obj)
+        .then((url) => {
+          if (usdzCache.current) URL.revokeObjectURL(usdzCache.current.url);
+          usdzCache.current = { key: usdzKey, url };
+        })
+        .catch(() => undefined);
+    }, 1800);
+    return () => window.clearTimeout(id);
+  }, [realAR, phase, usdzKey]);
+
+  /* ---------- AR Quick Look / WebXR 에서 돌아오면 카메라 다시 켜기 ---------- */
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible' || !resumeCameraAfterAR.current || xrSession) return;
+      resumeCameraAfterAR.current = false;
+      void camera.start();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
+  }, [camera, xrSession]);
 
   /* ---------- 접속 기록 (집사바라기 / 올빼미 칭호용) ---------- */
   const visitedFor = useRef<string | null>(null);
@@ -236,6 +294,88 @@ export default function App() {
     showToast('공유하기는 다음 업데이트에서 열려요');
   }, [showToast]);
 
+  /* ---------- 실제 공간에 놓기 ---------- */
+  const handleRealAR = useCallback(() => {
+    sound.unlock();
+    sound.tap();
+
+    if (realAR === 'webxr') {
+      // 안드로이드: ARCore 가 카메라를 써야 하므로 웹 카메라를 먼저 반납
+      const wasCameraOn = mode === 'camera';
+      if (wasCameraOn) camera.stop();
+      // ⚠️ requestSession 은 클릭 핸들러 안에서 await 없이 바로 호출해야 함
+      requestXRSession(rootRef.current)
+        .then((session) => {
+          setXrPlaced(false);
+          setXrSurfaceFound(false);
+          setShowHint(false);
+          setXrSession(session);
+          session.addEventListener('end', () => {
+            setXrSession(null);
+            setXrPlaced(false);
+            setXrSurfaceFound(false);
+            setResetSignal((v) => v + 1);
+            if (wasCameraOn) void camera.start();
+          });
+        })
+        .catch(() => {
+          if (wasCameraOn) void camera.start();
+          showToast('이 기기에서는 실제 공간 AR을 시작할 수 없어요 (ARCore 필요)');
+        });
+      return;
+    }
+
+    if (realAR === 'quicklook') {
+      const open = (url: string) => {
+        // AR Quick Look 이 카메라를 쓰는 동안 웹 카메라는 잠시 끄고, 돌아오면 다시 켬
+        if (mode === 'camera') {
+          camera.stop();
+          resumeCameraAfterAR.current = true;
+        }
+        openQuickLook(url, `${profile?.name ?? 'pocket-pet'}.usdz`);
+      };
+      if (usdzCache.current && usdzCache.current.key === usdzKey) {
+        open(usdzCache.current.url);
+        return;
+      }
+      const obj = petRegistry.object;
+      if (!obj) {
+        showToast('펫을 불러오는 중이에요. 잠시 후 다시 눌러 주세요');
+        return;
+      }
+      setRealARPreparing(true);
+      void exportPetUsdz(obj)
+        .then((url) => {
+          if (usdzCache.current) URL.revokeObjectURL(usdzCache.current.url);
+          usdzCache.current = { key: usdzKey, url };
+          open(url);
+        })
+        .catch(() => showToast('AR 모델을 만들지 못했어요. 다시 시도해 주세요'))
+        .finally(() => setRealARPreparing(false));
+    }
+  }, [realAR, mode, camera, showToast, profile, usdzKey]);
+
+  const handleXRReplace = useCallback(() => {
+    sound.tap();
+    setXrReplaceSignal((v) => v + 1);
+  }, []);
+
+  const handleXRExit = useCallback(() => {
+    sound.tap();
+    void xrSession?.end().catch(() => undefined);
+  }, [xrSession]);
+
+  const handleXRPlacedChange = useCallback(
+    (placed: boolean) => {
+      setXrPlaced(placed);
+      if (placed && profile) {
+        sound.voice(profile.species, 'call');
+        showToast(`${josa(profile.name, '이/가')} 진짜 바닥 위에 나타났어요!`);
+      }
+    },
+    [profile, showToast],
+  );
+
   /* ---------- 3D 씬 → 상태 반영 ---------- */
   const handleActionComplete = useCallback(
     (type: PetActionType) => {
@@ -266,12 +406,13 @@ export default function App() {
     setShowHint(false);
   }, []);
 
-  const studioBackdrop = mode === 'studio' ? 'bg-[#FCEFF3]' : 'bg-black';
+  // 실제 공간 AR 중에는 HUD 뒤로 실제 카메라 화면이 보여야 하므로 배경을 비움
+  const studioBackdrop = inXR ? 'bg-transparent' : mode === 'studio' ? 'bg-[#FCEFF3]' : 'bg-black';
 
   return (
-    <div className={`relative h-[100dvh] w-screen select-none overflow-hidden ${studioBackdrop}`}>
+    <div ref={rootRef} className={`relative h-[100dvh] w-screen select-none overflow-hidden ${studioBackdrop}`}>
       {/* 1) 카메라 영상 레이어 */}
-      <CameraBackground stream={camera.stream} visible={mode === 'camera'} mirrored={camera.isFrontFacing} />
+      <CameraBackground stream={camera.stream} visible={mode === 'camera' && !inXR} mirrored={camera.isFrontFacing} />
 
       {/* 2) 3D AR 씬 */}
       {phase === 'main' && profile && (
@@ -282,6 +423,10 @@ export default function App() {
           resetSignal={resetSignal}
           command={command}
           isSleeping={pet.isSleeping}
+          xrSession={xrSession}
+          xrReplaceSignal={xrReplaceSignal}
+          onXRPlacedChange={handleXRPlacedChange}
+          onXRSurfaceFound={setXrSurfaceFound}
           onInteract={handleInteract}
           onPetStroke={handlePetStroke}
           onWakeByTouch={handleWakeByTouch}
@@ -313,6 +458,14 @@ export default function App() {
           onPhotoCard={handlePhotoCard}
           onShare={handleShare}
           onWake={handleWake}
+          realAR={realAR}
+          realARPreparing={realARPreparing}
+          xrActive={inXR}
+          xrPlaced={xrPlaced}
+          xrSurfaceFound={xrSurfaceFound}
+          onRealAR={handleRealAR}
+          onXRReplace={handleXRReplace}
+          onXRExit={handleXRExit}
         />
       )}
 

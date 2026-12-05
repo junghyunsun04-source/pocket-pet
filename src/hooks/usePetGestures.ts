@@ -51,8 +51,8 @@ type Gesture =
       armed: boolean;
     };
 
-export function clampScale(v: number): number {
-  return THREE.MathUtils.clamp(v, PET_SCALE_MIN, PET_SCALE_MAX);
+export function clampScale(v: number, range: [number, number] = [PET_SCALE_MIN, PET_SCALE_MAX]): number {
+  return THREE.MathUtils.clamp(v, range[0], range[1]);
 }
 
 export function clampToArea(x: number, z: number, radius = PET_MOVE_RADIUS): { x: number; z: number } {
@@ -79,6 +79,8 @@ interface Options {
   /** true 면 펫이 행동 중(간식/놀이)이라 제스처 무시 */
   busyRef: MutableRefObject<boolean>;
   handlers: MutableRefObject<PetGestureHandlers>;
+  /** 크기 조절 범위 (실제 공간 AR 에서는 미터 단위로 작아짐) */
+  scaleRange?: MutableRefObject<[number, number]>;
 }
 
 /**
@@ -89,7 +91,7 @@ interface Options {
  *  - 두 손가락 핀치 / 휠         : 크기 0.5 ~ 2.0배
  *  - 두 손가락 비틀기 / 우클릭   : Y축 회전
  */
-export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers }: Options): void {
+export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, scaleRange }: Options): void {
   useEffect(() => {
     const el = gl.domElement;
     const raycaster = new THREE.Raycaster();
@@ -101,6 +103,7 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers }
     let lifted = false;
 
     const h = () => handlers.current;
+    const range = (): [number, number] => scaleRange?.current ?? [PET_SCALE_MIN, PET_SCALE_MAX];
 
     const setLift = (value: boolean) => {
       if (lifted === value) return;
@@ -294,7 +297,7 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers }
           const [a, b] = pair;
           const distance = Math.hypot(b.x - a.x, b.y - a.y);
           const angle = Math.atan2(b.y - a.y, b.x - a.x);
-          t.scale = clampScale(gesture.startScale * (distance / gesture.startDistance));
+          t.scale = clampScale(gesture.startScale * (distance / gesture.startDistance), range());
           // 화면에서 시계 방향으로 돌리면 위에서 봤을 때도 시계 방향(= -Y 회전)
           t.rotationY = gesture.startRotation - wrapAngle(angle - gesture.startAngle);
           break;
@@ -337,7 +340,7 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers }
       if (busyRef.current) return;
       // 트랙패드 핀치(ctrlKey)는 deltaY 가 작으므로 감도를 더 높임
       const sensitivity = e.ctrlKey ? 0.01 : 0.0015;
-      target.current.scale = clampScale(target.current.scale * Math.exp(-e.deltaY * sensitivity));
+      target.current.scale = clampScale(target.current.scale * Math.exp(-e.deltaY * sensitivity), range());
     };
 
     const onContextMenu = (e: Event) => e.preventDefault();
@@ -360,5 +363,5 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers }
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('contextmenu', onContextMenu);
     };
-  }, [gl, camera, petRef, target, busyRef, handlers]);
+  }, [gl, camera, petRef, target, busyRef, handlers, scaleRange]);
 }

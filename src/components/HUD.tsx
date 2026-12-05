@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import {
   Aperture,
   Bone,
@@ -11,18 +11,23 @@ import {
   Hand,
   Heart,
   Loader2,
+  LocateFixed,
   Moon,
   Move,
   RotateCcw,
+  Scan,
   Share2,
   Sun,
   Volleyball,
   Volume2,
   VolumeX,
+  X,
   Zap,
   ZoomIn,
 } from 'lucide-react';
 import type { CameraStatus, PetProfile, PetStats, SceneMode, SleepReason, StatKey } from '../types/pet';
+import type { RealARSupport } from '../lib/realAR';
+import { josa } from '../lib/josa';
 import { STAT_LABEL } from '../types/pet';
 
 interface HUDProps {
@@ -46,6 +51,17 @@ interface HUDProps {
   onPhotoCard: () => void;
   onShare: () => void;
   onWake: () => void;
+  /** 실제 공간 인식 AR 지원 방식 */
+  realAR: RealARSupport;
+  /** 아이폰 AR Quick Look 모델 준비 중 */
+  realARPreparing: boolean;
+  /** WebXR 실제 공간 AR 진행 중 */
+  xrActive: boolean;
+  xrPlaced: boolean;
+  xrSurfaceFound: boolean;
+  onRealAR: () => void;
+  onXRReplace: () => void;
+  onXRExit: () => void;
 }
 
 /** 글래스모피즘 공통 스타일 */
@@ -173,7 +189,25 @@ export function HUD({
   onPhotoCard,
   onShare,
   onWake,
+  realAR,
+  realARPreparing,
+  xrActive,
+  xrPlaced,
+  xrSurfaceFound,
+  onRealAR,
+  onXRReplace,
+  onXRExit,
 }: HUDProps) {
+  // 실제 공간 AR 중 HUD 버튼을 눌러도 "펫 놓기(select)" 가 같이 실행되지 않도록 막음
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return undefined;
+    const block = (e: Event) => e.preventDefault();
+    el.addEventListener('beforexrselect', block);
+    return () => el.removeEventListener('beforexrselect', block);
+  }, []);
+
   const SpeciesIcon = profile.species === 'dog' ? Dog : Cat;
   const TreatIcon = profile.species === 'dog' ? Bone : Fish;
   const cameraOn = mode === 'camera';
@@ -181,7 +215,7 @@ export function HUD({
   const sleeping = sleepReason !== null;
 
   return (
-    <div className="pointer-events-none absolute inset-0 z-20">
+    <div ref={rootRef} className="pointer-events-none absolute inset-0 z-20">
       {/* ================= 상단 ================= */}
       <div className="flex items-start justify-between gap-3 px-3.5 pt-[max(12px,env(safe-area-inset-top))]">
         {/* 유리 이름표 + 해시태그 + 미니 게이지 */}
@@ -224,15 +258,21 @@ export function HUD({
           <IconButton label="위치 초기화" onClick={onResetPosition}>
             <RotateCcw className="h-[18px] w-[18px]" strokeWidth={2.5} />
           </IconButton>
-          <IconButton label={cameraOn ? '카메라 끄기 (스튜디오 모드)' : '카메라 켜기'} onClick={onToggleCamera} active={cameraOn} disabled={requesting}>
-            {requesting ? (
-              <Loader2 className="h-[18px] w-[18px] animate-spin" />
-            ) : cameraOn ? (
-              <Camera className="h-[18px] w-[18px]" strokeWidth={2.5} />
-            ) : (
-              <CameraOff className="h-[18px] w-[18px]" strokeWidth={2.5} />
-            )}
-          </IconButton>
+          {xrActive ? (
+            <IconButton label="실제 공간 AR 끝내기" onClick={onXRExit} active>
+              <X className="h-[18px] w-[18px]" strokeWidth={2.8} />
+            </IconButton>
+          ) : (
+            <IconButton label={cameraOn ? '카메라 끄기 (스튜디오 모드)' : '카메라 켜기'} onClick={onToggleCamera} active={cameraOn} disabled={requesting}>
+              {requesting ? (
+                <Loader2 className="h-[18px] w-[18px] animate-spin" />
+              ) : cameraOn ? (
+                <Camera className="h-[18px] w-[18px]" strokeWidth={2.5} />
+              ) : (
+                <CameraOff className="h-[18px] w-[18px]" strokeWidth={2.5} />
+              )}
+            </IconButton>
+          )}
           <IconButton label={muted ? '소리 켜기' : '소리 끄기'} onClick={onToggleMute}>
             {muted ? <VolumeX className="h-[18px] w-[18px]" strokeWidth={2.5} /> : <Volume2 className="h-[18px] w-[18px]" strokeWidth={2.5} />}
           </IconButton>
@@ -253,6 +293,42 @@ export function HUD({
 
       {/* ================= 하단 ================= */}
       <div className="absolute inset-x-0 bottom-0 flex flex-col items-center gap-2.5 px-4 pb-[max(16px,env(safe-area-inset-bottom))]">
+        {/* ---------- 실제 공간 AR ---------- */}
+        {xrActive && !xrPlaced && (
+          <div className={`pointer-events-auto flex animate-fade-up flex-col items-center gap-1 rounded-[22px] px-5 py-3 text-center ${GLASS}`}>
+            <span className="flex items-center gap-1.5 text-[13px] font-extrabold text-pet-ink">
+              <Scan className={`h-4 w-4 ${xrSurfaceFound ? 'text-pet-coral' : 'animate-pulse text-pet-ink/60'}`} strokeWidth={2.6} />
+              {xrSurfaceFound ? '동그라미가 보이면 화면을 톡!' : '바닥이나 책상을 천천히 비춰 주세요'}
+            </span>
+            <span className="text-[11px] font-medium text-pet-ink/55">
+              {xrSurfaceFound ? `${josa(profile.name, '이/가')} 그 자리에 나타나요` : '폰을 살짝 좌우로 움직이면 더 빨리 찾아요'}
+            </span>
+          </div>
+        )}
+        {xrActive && xrPlaced && (
+          <button
+            type="button"
+            onClick={onXRReplace}
+            className={`pointer-events-auto flex items-center gap-1.5 rounded-full px-4 py-2 text-[12px] font-bold text-pet-ink/80 transition active:scale-95 ${GLASS}`}
+          >
+            <LocateFixed className="h-4 w-4 text-pet-coral" strokeWidth={2.5} />
+            다른 곳에 다시 놓기
+          </button>
+        )}
+        {!xrActive && realAR !== 'none' && (
+          <button
+            type="button"
+            onClick={onRealAR}
+            disabled={realARPreparing}
+            className="pointer-events-auto flex items-center gap-2 rounded-full border border-white/60 bg-gradient-to-r from-[#7C6CF2]/90 to-[#B48CF5]/90 py-2 pl-2 pr-4 text-[12.5px] font-extrabold text-white shadow-[0_8px_24px_-6px_rgba(124,108,242,0.6)] backdrop-blur-xl transition active:scale-95 disabled:opacity-70"
+          >
+            <span className="flex h-7 w-7 items-center justify-center rounded-full bg-white/25">
+              {realARPreparing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Scan className="h-4 w-4" strokeWidth={2.6} />}
+            </span>
+            {realARPreparing ? '실제 공간 준비 중…' : realAR === 'webxr' ? '실제 바닥·책상에 놓기' : '실제 공간에 꺼내 놓기 (아이폰 AR)'}
+          </button>
+        )}
+
         {/* 수면 중: 깨우기 */}
         {sleeping && (
           <div className={`pointer-events-auto flex animate-fade-up items-center gap-3 rounded-full py-1.5 pl-4 pr-1.5 ${GLASS}`}>

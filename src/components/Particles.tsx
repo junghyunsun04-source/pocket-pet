@@ -164,7 +164,7 @@ const easeOutBack = (x: number) => {
 
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 
-export const Particles = forwardRef<ParticleApi>(function Particles(_, ref) {
+export const Particles = forwardRef<ParticleApi, { unit?: number }>(function Particles({ unit = 1 }, ref) {
   const camera = useThree((s) => s.camera);
   const pools = useMemo<Record<ParticleKind, Slot[]>>(
     () => ({ heart: createPool('heart'), sparkle: createPool('sparkle'), z: createPool('z') }),
@@ -197,7 +197,7 @@ export const Particles = forwardRef<ParticleApi>(function Particles(_, ref) {
           if (kind === 'heart') {
             slot.life = rand(1.2, 1.6);
             slot.size = rand(0.07, 0.1);
-            slot.position.add(new THREE.Vector3(rand(-0.12, 0.12), rand(0, 0.08), rand(-0.05, 0.05)));
+            slot.position.add(new THREE.Vector3(rand(-0.12, 0.12), rand(0, 0.08), rand(-0.05, 0.05)).multiplyScalar(unit));
             slot.velocity.set(rand(-0.16, 0.16), rand(0.5, 0.75), rand(-0.08, 0.08));
             slot.material.color.set(HEART_COLORS[Math.floor(Math.random() * HEART_COLORS.length)]);
           } else if (kind === 'sparkle') {
@@ -212,11 +212,14 @@ export const Particles = forwardRef<ParticleApi>(function Particles(_, ref) {
             slot.velocity.set(rand(0.05, 0.1), rand(0.2, 0.26), 0);
           }
           // 보이기는 다음 업데이트에서 위치·크기를 계산한 뒤에 (첫 프레임 번쩍임 방지)
+          // 실제 공간 AR(미터 단위)에서는 크기·속도를 월드 배율에 맞춤
+          slot.size *= unit;
+          slot.velocity.multiplyScalar(unit);
           if (slot.mesh) slot.mesh.visible = false;
         }
       },
     }),
-    [pools],
+    [pools, unit],
   );
 
   useFrame((_, delta) => {
@@ -247,12 +250,12 @@ export const Particles = forwardRef<ParticleApi>(function Particles(_, ref) {
           scale = slot.size * pop;
           opacity = 1 - THREE.MathUtils.smoothstep(p, 0.55, 1);
           mesh.position.copy(slot.position);
-          mesh.position.x += Math.sin(slot.age * 6 + slot.seed) * 0.03;
+          mesh.position.x += Math.sin(slot.age * 6 + slot.seed) * 0.03 * unit;
           mesh.quaternion.copy(camera.quaternion);
           mesh.rotateZ(Math.sin(slot.age * 5 + slot.seed) * 0.25);
           mesh.rotateY(Math.sin(slot.age * 3 + slot.seed) * 0.5);
         } else if (kind === 'sparkle') {
-          slot.velocity.y -= 1.3 * dt;
+          slot.velocity.y -= 1.3 * unit * dt;
           slot.velocity.multiplyScalar(1 - 1.8 * dt);
           slot.position.addScaledVector(slot.velocity, dt);
           scale = slot.size * Math.min(1, slot.age / 0.08) * Math.pow(1 - p, 0.6);
@@ -265,7 +268,7 @@ export const Particles = forwardRef<ParticleApi>(function Particles(_, ref) {
           scale = slot.size * (0.6 + 0.8 * p);
           opacity = Math.min(1, slot.age / 0.25) * (1 - THREE.MathUtils.smoothstep(p, 0.65, 1));
           mesh.position.copy(slot.position);
-          mesh.position.x += Math.sin(slot.age * 2.2 + slot.seed) * 0.04;
+          mesh.position.x += Math.sin(slot.age * 2.2 + slot.seed) * 0.04 * unit;
           mesh.quaternion.copy(camera.quaternion);
           mesh.rotateZ(0.25 + Math.sin(slot.age * 2 + slot.seed) * 0.15);
         }
