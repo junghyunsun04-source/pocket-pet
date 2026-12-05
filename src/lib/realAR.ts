@@ -72,6 +72,8 @@ export async function exportPetUsdz(source: THREE.Object3D, meters = REAL_WORLD_
 
   const replaced: THREE.Material[] = [];
   clone.traverse((obj) => {
+    // 털 셸 등 실시간 전용 오브젝트는 내보내지 않음
+    if (obj.userData.noExport) obj.visible = false;
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh) return;
     const mat = mesh.material as THREE.Material;

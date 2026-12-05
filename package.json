@@ -1,7 +1,7 @@
 {
   "name": "pocket-pet",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "포켓 펫(Pocket Pet) - 설치 없이 모바일 브라우저에서 바로 실행되는 3D AR 강아지·고양이 다마고치",
   "scripts": {

@@ -9,6 +9,7 @@ import type { XR8HitResult, XR8Reality, XR8Runtime } from '../lib/xr8';
 import { PetActor } from './PetActor';
 import { PetEnvironment } from './PetEnvironment';
 import { StudioBackground } from './StudioBackground';
+import { FUR_LAYER } from '../lib/sculpt/furMaterial';
 
 /* =====================================================================
  * 카메라 기본 배치 (일반 모드)
@@ -397,7 +398,8 @@ function XR8Bridge({
 
     runtime.onRender = (reality) => {
       applyFrame(reality);
-      advance(performance.now());
+      // ⚠️ R3F 의 advance 는 "초" 단위 타임스탬프를 받음 (ms 를 넘기면 애니메이션 시계가 프레임마다 16초씩 튀어 귀·꼬리가 파바박 떨림)
+      advance(performance.now() / 1000);
     };
 
     const onTap = () => {
@@ -498,6 +500,7 @@ export function ARScene({
           gl.toneMapping = THREE.ACESFilmicToneMapping;
           gl.toneMappingExposure = 1.15;
           camera.lookAt(CAMERA_TARGET);
+          camera.layers.enable(FUR_LAYER); // 털 셸 레이어 보이기 (접지 그림자 계산에서는 제외됨)
         }}
       >
         <SceneLights />

@@ -19,8 +19,10 @@ import { TOY_RADIUS, TREAT_REST_Y, Toy3D, Treat3D } from './PlayProps';
 
 /** 펫을 들어 올렸을 때 높이 (스케일 1 기준) */
 const LIFT_HEIGHT = 0.14;
-/** 펫 원점 → 입(주둥이)까지 거리 (스케일 1 기준) */
-const MOUTH_REACH = 0.42;
+/** 펫 원점 → 입(주둥이)까지 거리 (스케일 1 기준) — 강아지는 주둥이가 길어서 더 멂 */
+const MOUTH_REACH = { dog: 0.6, cat: 0.42 } as const;
+/** 머리 위치 (파티클 기준점, 스케일 1 기준) */
+const HEAD_POS = { dog: { y: 0.9, z: 0.42 }, cat: { y: 0.98, z: 0.3 } } as const;
 /** 간식 비행 시간 / 중력 */
 const TREAT_FLIGHT = 0.8;
 const TREAT_GRAVITY = -7;
@@ -194,7 +196,8 @@ export function PetActor({
     const sleep = driver.current.sleep;
     if (!pet) return out.set(0, 1.1, 0);
     pet.updateMatrixWorld();
-    return pet.localToWorld(out.set(0, 0.98 + up - 0.36 * sleep, 0.3 - 0.05 * sleep));
+    const hp = HEAD_POS[species];
+    return pet.localToWorld(out.set(0, hp.y + up - 0.36 * sleep, hp.z - 0.05 * sleep));
   };
 
   /** 펫 몸이 (x,z) 를 바라보도록 목표 회전 설정 (가장 가까운 방향으로 돎) */
@@ -778,7 +781,7 @@ export function PetActor({
             const dx = tr.pos.x - c.x;
             const dz = tr.pos.z - c.z;
             const dist = Math.hypot(dx, dz);
-            const reach = MOUTH_REACH * c.scale;
+            const reach = MOUTH_REACH[species] * c.scale;
             b.fromX = c.x;
             b.fromZ = c.z;
             if (dist > reach) {
@@ -869,7 +872,7 @@ export function PetActor({
           const dx = toy.pos.x - c.x;
           const dz = toy.pos.z - c.z;
           const dist = Math.hypot(dx, dz);
-          const reach = MOUTH_REACH * c.scale + r;
+          const reach = MOUTH_REACH[species] * c.scale + r;
           const toySpeed = Math.hypot(toy.vel.x, toy.vel.z);
           faceTowards(toy.pos.x, toy.pos.z);
           d.lookYaw = 0;

@@ -8,6 +8,7 @@ import { PET_NAME_MAX_LENGTH, SPECIES_LABEL, SPECIES_NAME_PLACEHOLDER } from '..
 import { createPetProfile } from '../lib/storage';
 import { PetModel } from './PetModel';
 import { PetEnvironment } from './PetEnvironment';
+import { FUR_LAYER } from '../lib/sculpt/furMaterial';
 
 interface OnboardingProps {
   onComplete: (profile: PetProfile) => void;
@@ -98,6 +99,7 @@ function PetPreview({ species }: { species: PetSpecies }) {
         onCreated={({ gl, camera }) => {
           gl.setClearColor(0x000000, 0);
           camera.lookAt(0, 0.5, 0);
+          camera.layers.enable(FUR_LAYER);
         }}
       >
         <hemisphereLight args={['#FFF6EC', '#CDBDEB', 0.7]} />

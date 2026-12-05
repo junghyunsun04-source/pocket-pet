@@ -6,6 +6,8 @@ import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js
 import type { PetAnimDriver, PetAnimDriverRef, PetModelProps } from '../types/pet';
 import { createAnimDriver } from '../types/pet';
 import { SafeBoundary } from './SafeBoundary';
+import { EarSpring, nextTwitchTime } from '../lib/earSpring';
+import { SculptedDog } from './pets/SculptedDog';
 
 /* =====================================================================
  * 공용 지오메트리 (모듈 단위 1회 생성 → 모든 메시가 공유, 메모리 절약)
@@ -32,16 +34,6 @@ interface PetPalette {
   line: string;
 }
 
-const DOG_PALETTE: PetPalette = {
-  fur: '#E9974C', // 시바 황구색
-  furDark: '#C9772F',
-  cream: '#FFF3E2',
-  innerEar: '#FFD7C0',
-  nose: '#1B1416',
-  blush: '#FF8FA3',
-  tongue: '#FF7186',
-  line: '#3A2A26',
-};
 
 const CAT_PALETTE: PetPalette = {
   fur: '#F6A54E', // 치즈 태비
@@ -191,9 +183,8 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
     blinkNext: 1.2 + Math.random() * 2,
     blinkStart: -1,
     blinkDouble: false,
-    twitchNext: 2 + Math.random() * 3,
-    twitchStart: -1,
-    twitchEar: 0,
+    twitchNext: 4 + Math.random() * 4,
+    earSprings: null as EarSpring[] | null,
   });
 
   useFrame(({ clock }, delta) => {
@@ -309,38 +300,28 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
       }
     }
 
-    /* ---------- 귀: 상시 미세 움직임 + 가끔 쫑긋 / 잘 때·달릴 때 젖힘 ---------- */
-    if (s.twitchStart < 0 && clockT >= s.twitchNext) {
-      s.twitchStart = clockT;
-      s.twitchEar = Math.random() < 0.5 ? 0 : 1;
-    }
-    let twitch = 0;
-    if (s.twitchStart >= 0) {
-      const p = (clockT - s.twitchStart) / 0.38;
-      if (p >= 1) {
-        s.twitchStart = -1;
-        s.twitchNext = clockT + 2.5 + Math.random() * 4;
-      } else {
-        twitch = Math.sin(p * Math.PI) * (1 - p * 0.3);
+    /* ---------- 귀: 감쇠 스프링으로 부드럽게 (가끔 한쪽만 쫑긋) ---------- */
+    if (!s.earSprings) s.earSprings = o.ears.map((e) => new EarSpring(e.rotation[0], e.rotation[2]));
+    if (clockT >= s.twitchNext) {
+      s.twitchNext = nextTwitchTime(clockT);
+      if (awake > 0.5) {
+        const ear = s.earSprings[Math.random() < 0.5 ? 0 : 1];
+        ear?.x.kick(-2.2); // 뒤로 살짝 까딱했다가 스프링으로 복귀
       }
     }
     refs.ears.current.forEach((ear, i) => {
       if (!ear) return;
       const spec = o.ears[i];
-      if (!spec) return;
+      const spring = s.earSprings?.[i];
+      if (!spec || !spring) return;
       const side = i === 0 ? 1 : -1;
-      const flick = i === s.twitchEar ? twitch * awake : 0;
-      ear.rotation.x =
-        spec.rotation[0] +
-        Math.sin(t * 1.1 + i) * 0.035 * awake -
-        flick * 0.45 +
-        s.lift * 0.25 -
-        sleep * 0.35 -
-        s.lie * 0.12 -
-        s.run * 0.3;
+      // 상태별 목표 각도: 쉬거나 달리면 뒤로 젖히고, 신나면 살짝 세움
+      const targetX =
+        spec.rotation[0] + Math.sin(t * 0.6 + i) * 0.02 * awake + s.lift * 0.2 - rest * 0.32 - s.run * 0.28 + s.excited * 0.05;
+      const targetZ = spec.rotation[2] + side * (rest * 0.12 + s.happy * 0.06);
+      ear.rotation.x = spring.x.update(targetX, dt);
       ear.rotation.y = spec.rotation[1];
-      ear.rotation.z =
-        spec.rotation[2] + side * (Math.sin(t * 1.6 + i * 1.3) * 0.045 * awake + flick * 0.28 + sleep * 0.12);
+      ear.rotation.z = spring.z.update(targetZ, dt);
     });
 
     /* ---------- 꼬리 ---------- */
@@ -552,134 +533,6 @@ function Blush({ position, mats, size = 0.05 }: { position: [number, number, num
       scale={[size, size * 0.62, size * 0.38]}
       renderOrder={2}
     />
-  );
-}
-
-/* =====================================================================
- * 프로시저럴 강아지 (시바 / 코기 스타일)
- * ===================================================================== */
-const DOG_EARS: EarSpec[] = [
-  { position: [-0.19, 0.215, -0.03], rotation: [-0.1, 0, 0.36] },
-  { position: [0.19, 0.215, -0.03], rotation: [-0.1, 0, -0.36] },
-];
-const DOG_HEAD: [number, number] = [0.9, 0.33];
-const DOG_BODY_Y = 0.43;
-const DOG_LEGS: [number, number, number][] = [
-  [-0.18, 0.3, 0.26],
-  [0.18, 0.3, 0.26],
-  [-0.18, 0.3, -0.26],
-  [0.18, 0.3, -0.26],
-];
-
-function ProceduralDog({ lifted, driver }: { lifted: boolean; driver?: PetAnimDriverRef }) {
-  const mats = usePetMaterials(DOG_PALETTE);
-  const refs = useRigRefs();
-
-  const tail: TailSpec = useMemo(
-    () => ({
-      count: 6,
-      segLen: 0.06,
-      radius: 0.06,
-      taper: 0.25,
-      baseRot: [-0.45, 0, 0],
-      curl: 0.5,
-      sleepBaseX: -1.75,
-      materialFor: (i, count) => (i >= count - 2 ? mats.cream : mats.fur),
-    }),
-    [mats],
-  );
-
-  usePetAnimation(refs, {
-    ears: DOG_EARS,
-    tail,
-    tailMode: 'wag',
-    headBase: DOG_HEAD,
-    bodyBaseY: DOG_BODY_Y,
-    legHips: DOG_LEGS,
-    sleepDrop: 0.17,
-    lifted,
-    breathSpeed: 2.6,
-    driver,
-  });
-
-  return (
-    <group>
-      {/* ---------- 다리 ---------- */}
-      {DOG_LEGS.map((hip, i) => (
-        <Leg
-          key={i}
-          hip={hip}
-          radius={0.078}
-          length={0.15}
-          pawRadius={0.085}
-          mats={mats}
-          register={(el) => {
-            refs.legs.current[i] = el;
-          }}
-        />
-      ))}
-
-      {/* ---------- 몸통 (숨쉬기 그룹) ---------- */}
-      <group ref={refs.body} position={[0, DOG_BODY_Y, 0]}>
-        <mesh geometry={SPHERE} material={mats.fur} scale={[0.36, 0.32, 0.5]} />
-        {/* 배 (몸통보다 살짝 바깥으로 나오게 해 경계면 깜빡임 방지) */}
-        <mesh geometry={SPHERE} material={mats.cream} position={[0, -0.1, 0.04]} scale={[0.3, 0.25, 0.42]} />
-        {/* 하얀 가슴털 */}
-        <mesh geometry={SPHERE} material={mats.cream} position={[0, -0.02, 0.315]} scale={[0.26, 0.29, 0.215]} />
-        {/* 엉덩이 볼륨 */}
-        <mesh geometry={SPHERE} material={mats.fur} position={[0, 0.02, -0.3]} scale={[0.33, 0.28, 0.24]} />
-        {/* ---------- 꼬리 (돌돌 말린 시바 꼬리) — 몸통과 함께 내려앉도록 자식으로 ---------- */}
-        <group position={[0, 0.19, -0.4]}>
-          <TailSegment index={0} spec={tail} refs={refs.tail} />
-        </group>
-      </group>
-
-      {/* ---------- 머리 ---------- */}
-      <group ref={refs.head} position={[0, DOG_HEAD[0], DOG_HEAD[1]]}>
-        <mesh geometry={SPHERE} material={mats.fur} scale={[0.357, 0.323, 0.323]} />
-        {/* 볼살 (통통한 얼굴 실루엣) */}
-        <mesh geometry={SPHERE} material={mats.fur} position={[-0.16, -0.07, 0.06]} scale={[0.19, 0.17, 0.2]} />
-        <mesh geometry={SPHERE} material={mats.fur} position={[0.16, -0.07, 0.06]} scale={[0.19, 0.17, 0.2]} />
-        {/* 크림색 얼굴 아래쪽 */}
-        <mesh geometry={SPHERE} material={mats.cream} position={[0, -0.095, 0.12]} scale={[0.26, 0.19, 0.23]} />
-        {/* 주둥이 */}
-        <mesh geometry={SPHERE} material={mats.cream} position={[0, -0.085, 0.29]} scale={[0.14, 0.1, 0.1]} />
-        {/* 코 */}
-        <mesh geometry={SPHERE} material={mats.nose} position={[0, -0.04, 0.385]} scale={[0.056, 0.04, 0.036]} />
-        <mesh
-          geometry={SPHERE_LOW}
-          material={mats.highlight}
-          position={[0.016, -0.026, 0.416]}
-          scale={[0.012, 0.007, 0.004]}
-        />
-        {/* ω 입 */}
-        <mesh geometry={SMILE_ARC} material={mats.line} position={[-0.026, -0.112, 0.379]} rotation={[0.15, 0, Math.PI]} />
-        <mesh geometry={SMILE_ARC} material={mats.line} position={[0.026, -0.112, 0.379]} rotation={[0.15, 0, Math.PI]} />
-        {/* 빼꼼 혀 */}
-        <mesh geometry={SPHERE_LOW} material={mats.tongue} position={[0, -0.148, 0.355]} scale={[0.034, 0.026, 0.022]} />
-        {/* 눈 */}
-        <Eye position={[-0.125, 0.03, 0.287]} radius={0.05} side={-1} mats={mats} rig={refs.eyes.current[0]} />
-        <Eye position={[0.125, 0.03, 0.287]} radius={0.05} side={1} mats={mats} rig={refs.eyes.current[1]} />
-        {/* 시바 특유의 크림색 눈썹 점 (마로마유) */}
-        <mesh geometry={SPHERE_LOW} material={mats.cream} position={[-0.1, 0.122, 0.281]} scale={[0.034, 0.021, 0.014]} />
-        <mesh geometry={SPHERE_LOW} material={mats.cream} position={[0.1, 0.122, 0.281]} scale={[0.034, 0.021, 0.014]} />
-        {/* 볼터치 */}
-        <Blush position={[-0.195, -0.048, 0.272]} mats={mats} />
-        <Blush position={[0.195, -0.048, 0.272]} mats={mats} />
-        {/* 쫑긋한 귀 */}
-        {DOG_EARS.map((spec, i) => (
-          <Ear
-            key={i}
-            spec={spec}
-            size={{ radius: 0.105, height: 0.23, depth: 0.5 }}
-            mats={mats}
-            register={(el) => {
-              refs.ears.current[i] = el;
-            }}
-          />
-        ))}
-      </group>
-    </group>
   );
 }
 
@@ -935,7 +788,7 @@ function GLBPet({ url, animationName, driver }: { url: string; animationName?: s
 export function PetModel({ species, glbUrl, animationName, lifted = false, driver }: PetModelProps) {
   const procedural =
     species === 'dog' ? (
-      <ProceduralDog lifted={lifted} driver={driver} />
+      <SculptedDog lifted={lifted} driver={driver} />
     ) : (
       <ProceduralCat lifted={lifted} driver={driver} />
     );
