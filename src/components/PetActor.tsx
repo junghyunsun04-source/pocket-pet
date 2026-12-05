@@ -1,0 +1,708 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useFrame, useThree } from '@react-three/fiber';
+import * as THREE from 'three';
+import type { PetActionType, PetAnimDriver, PetCommand, PetProfile, PetTransform } from '../types/pet';
+import { DEFAULT_PET_TRANSFORM, createAnimDriver } from '../types/pet';
+import { clampToArea, usePetGestures, wrapAngle, type PetGestureHandlers } from '../hooks/usePetGestures';
+import { sound } from '../utils/sound';
+import { PetModel } from './PetModel';
+import { Particles, type ParticleApi } from './Particles';
+import { TOY_RADIUS, TREAT_REST_Y, Toy3D, Treat3D } from './PlayProps';
+
+/* =====================================================================
+ * PetActor — 펫 한 마리의 "몸과 마음"
+ *  - 배치 제스처 (이동/크기/회전) + 쓰다듬기
+ *  - 행동 상태머신: idle · feed(간식) · play(장난감)
+ *  - 수면 포즈 + Zzz, 하트/반짝이 파티클, 효과음 타이밍
+ * ===================================================================== */
+
+/** 펫을 들어 올렸을 때 높이 (스케일 1 기준) */
+const LIFT_HEIGHT = 0.14;
+/** 펫 원점 → 입(주둥이)까지 거리 (스케일 1 기준) */
+const MOUTH_REACH = 0.42;
+/** 간식 비행 시간 / 중력 */
+const TREAT_FLIGHT = 0.8;
+const TREAT_GRAVITY = -7;
+/** 장난감 물리 */
+const TOY_GRAVITY = -9;
+const TOY_RESTITUTION = 0.58;
+const TOY_BOUNDS = 2.5;
+
+export interface PetActorProps {
+  profile: PetProfile;
+  resetSignal: number;
+  command: PetCommand | null;
+  isSleeping: boolean;
+  onInteract?: () => void;
+  /** 쓰다듬기 1단위 (firstInGesture: 이번 쓰다듬기의 첫 단위 → 양육 로그용) */
+  onPetStroke?: (firstInGesture: boolean) => void;
+  /** 자는 펫을 쓰다듬어 깨웠을 때 */
+  onWakeByTouch?: () => void;
+  /** 간식 먹기 / 놀이가 끝났을 때 (이때 스탯 반영) */
+  onActionComplete?: (type: PetActionType) => void;
+  /** 간식/놀이 연출 중 여부 */
+  onBusyChange?: (busy: boolean) => void;
+}
+
+type FeedPhase = 'fly' | 'settle' | 'hop' | 'chew' | 'happy';
+type PlayPhase = 'watch' | 'chase' | 'boop' | 'celebrate';
+
+type Behavior =
+  | { kind: 'idle' }
+  | { kind: 'feed'; phase: FeedPhase; t: number; nom: number; fromX: number; fromZ: number; toX: number; toZ: number }
+  | { kind: 'play'; phase: PlayPhase; t: number; round: number; chaseTime: number; booped: boolean };
+
+const now = () => performance.now() / 1000;
+const easeInOut = (x: number) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
+
+export function PetActor({
+  profile,
+  resetSignal,
+  command,
+  isSleeping,
+  onInteract,
+  onPetStroke,
+  onWakeByTouch,
+  onActionComplete,
+  onBusyChange,
+}: PetActorProps) {
+  const gl = useThree((s) => s.gl);
+  const camera = useThree((s) => s.camera);
+  const species = profile.species;
+
+  /* ---------- refs ---------- */
+  const petRef = useRef<THREE.Group>(null);
+  const treatRef = useRef<THREE.Group>(null);
+  const toyRef = useRef<THREE.Group>(null);
+  const particles = useRef<ParticleApi>(null);
+  const driver = useRef<PetAnimDriver>(createAnimDriver());
+
+  const target = useRef<PetTransform>({ ...DEFAULT_PET_TRANSFORM });
+  const current = useRef<PetTransform & { lift: number; hop: number }>({ ...DEFAULT_PET_TRANSFORM, lift: 0, hop: 0 });
+  const busyRef = useRef(false);
+  const [lifted, setLifted] = useState(false);
+  const liftedRef = useRef(false);
+
+  const sleepingRef = useRef(isSleeping);
+  sleepingRef.current = isSleeping;
+
+  const callbacks = useRef({ onInteract, onPetStroke, onWakeByTouch, onActionComplete, onBusyChange });
+  callbacks.current = { onInteract, onPetStroke, onWakeByTouch, onActionComplete, onBusyChange };
+
+  const sim = useRef({
+    behavior: { kind: 'idle' } as Behavior,
+    pettingUntil: 0,
+    happyUntil: 0,
+    strokeCount: 0,
+    wokeThisGesture: false,
+    purring: false,
+    zTimer: 0.4,
+    treat: {
+      active: false,
+      t: 0,
+      start: new THREE.Vector3(),
+      land: new THREE.Vector3(),
+      v0: new THREE.Vector3(),
+      pos: new THREE.Vector3(),
+      vel: new THREE.Vector3(),
+      spin: new THREE.Euler(),
+      scale: 1,
+    },
+    toy: {
+      active: false,
+      fading: false,
+      scale: 1,
+      pos: new THREE.Vector3(),
+      vel: new THREE.Vector3(),
+      quat: new THREE.Quaternion(),
+    },
+  });
+
+  const tmp = useMemo(
+    () => ({
+      v1: new THREE.Vector3(),
+      v2: new THREE.Vector3(),
+      v3: new THREE.Vector3(),
+      ndc: new THREE.Vector3(),
+      right: new THREE.Vector3(),
+      forward: new THREE.Vector3(),
+      q: new THREE.Quaternion(),
+      axis: new THREE.Vector3(),
+      raycaster: new THREE.Raycaster(),
+      ground: new THREE.Plane(new THREE.Vector3(0, 1, 0), 0),
+      ndc2: new THREE.Vector2(),
+    }),
+    [],
+  );
+
+  /* ---------- 헬퍼 ---------- */
+  const setBusy = (busy: boolean) => {
+    if (busyRef.current === busy) return;
+    busyRef.current = busy;
+    callbacks.current.onBusyChange?.(busy);
+  };
+
+  /** 펫 머리 위 월드 좌표 */
+  const headWorld = (out: THREE.Vector3, up = 0.2): THREE.Vector3 => {
+    const pet = petRef.current;
+    const sleep = driver.current.sleep;
+    if (!pet) return out.set(0, 1.1, 0);
+    pet.updateMatrixWorld();
+    return pet.localToWorld(out.set(0, 0.98 + up - 0.36 * sleep, 0.3 - 0.05 * sleep));
+  };
+
+  /** 펫 몸이 (x,z) 를 바라보도록 목표 회전 설정 (가장 가까운 방향으로 돎) */
+  const faceTowards = (x: number, z: number) => {
+    const c = current.current;
+    const dx = x - c.x;
+    const dz = z - c.z;
+    if (Math.hypot(dx, dz) < 1e-3) return;
+    const desired = Math.atan2(dx, dz);
+    target.current.rotationY = target.current.rotationY + wrapAngle(desired - target.current.rotationY);
+  };
+
+  /** 화면 좌표(NDC, -1~1) 아래 바닥(y=0) 지점 */
+  const groundFromScreen = (nx: number, ny: number, out: THREE.Vector3): THREE.Vector3 => {
+    tmp.ndc2.set(nx, ny);
+    tmp.raycaster.setFromCamera(tmp.ndc2, camera);
+    if (!tmp.raycaster.ray.intersectPlane(tmp.ground, out)) out.set(0, 0, 0);
+    return out;
+  };
+
+  /** 몸 기준 (x,z) 방향으로의 상대 각도 (고개 돌리기용) */
+  const relativeYaw = (x: number, z: number) => {
+    const c = current.current;
+    return wrapAngle(Math.atan2(x - c.x, z - c.z) - c.rotationY);
+  };
+
+  const finishBehavior = () => {
+    const d = driver.current;
+    d.run = 0;
+    d.chew = 0;
+    d.lookPitch = 0;
+    d.excited = 0;
+    current.current.hop = 0;
+    sim.current.behavior = { kind: 'idle' };
+    setBusy(false);
+  };
+
+  const abortBehavior = () => {
+    const s = sim.current;
+    if (s.behavior.kind === 'idle') return;
+    s.treat.active = false;
+    if (treatRef.current) treatRef.current.visible = false;
+    if (s.toy.active) s.toy.fading = true;
+    finishBehavior();
+  };
+
+  /* ---------- 제스처 (쓰다듬기 · 배치) ---------- */
+  const handlers = useRef<PetGestureHandlers>({
+    onInteract: () => callbacks.current.onInteract?.(),
+    onLiftChange: (value) => {
+      liftedRef.current = value;
+      setLifted(value);
+    },
+    onManipulateStart: () => undefined,
+    onTap: () => {
+      const s = sim.current;
+      s.happyUntil = now() + 0.7;
+      particles.current?.emit('heart', headWorld(tmp.v1, 0.12), 1);
+      sound.heartPop();
+      sound.voice(species, 'happy');
+    },
+    onStroke: (first) => {
+      const s = sim.current;
+      const t = now();
+      if (first) {
+        s.strokeCount = 0;
+        s.wokeThisGesture = false;
+      }
+      s.strokeCount += 1;
+      s.pettingUntil = t + 0.65;
+
+      // 자고 있으면 쓰다듬어 깨우기
+      if (sleepingRef.current && !s.wokeThisGesture) {
+        s.wokeThisGesture = true;
+        callbacks.current.onWakeByTouch?.();
+      }
+
+      particles.current?.emit('heart', headWorld(tmp.v1, 0.1), first ? 2 : 1);
+      sound.heartPop();
+      if (species === 'cat') {
+        if (!s.purring) {
+          s.purring = true;
+          sound.startPurr();
+        }
+      } else if (s.strokeCount % 5 === 0) {
+        sound.whine();
+      }
+      callbacks.current.onPetStroke?.(first);
+    },
+  });
+  // species 는 펫이 바뀌면 AR 씬이 새로 마운트되므로 최초 값으로 충분
+
+  usePetGestures({ gl, camera, petRef, target, busyRef, handlers });
+
+  /* ---------- 위치 초기화 ---------- */
+  const firstReset = useRef(true);
+  useEffect(() => {
+    if (firstReset.current) {
+      firstReset.current = false;
+      return;
+    }
+    abortBehavior();
+    target.current = { ...DEFAULT_PET_TRANSFORM };
+  }, [resetSignal]);
+
+  /* ---------- 깨어날 때 리액션 ---------- */
+  const prevSleeping = useRef(isSleeping);
+  useEffect(() => {
+    if (prevSleeping.current && !isSleeping) {
+      sim.current.happyUntil = now() + 1.3;
+      window.setTimeout(() => sound.voice(species, 'sleepy'), 250);
+      particles.current?.emit('sparkle', headWorld(tmp.v1, 0.15), 8);
+    }
+    if (!prevSleeping.current && isSleeping) {
+      sim.current.zTimer = 0.6;
+    }
+    prevSleeping.current = isSleeping;
+  }, [isSleeping]);
+
+  /* ---------- 명령 처리: 간식 / 놀기 ---------- */
+  const handledCommand = useRef<number | null>(command?.id ?? null);
+
+  const startFeed = () => {
+    const s = sim.current;
+    const c = current.current;
+    const tr = s.treat;
+
+    // 화면 아래쪽(카메라 바로 앞)에서 출발
+    const fwd = camera.getWorldDirection(tmp.v1);
+    const up = tmp.v2.set(0, 1, 0).applyQuaternion(camera.quaternion);
+    tr.start.copy(camera.position).addScaledVector(fwd, 0.7).addScaledVector(up, -0.42);
+
+    // 펫과 카메라 사이, 펫 코앞에 떨어지도록
+    const toCam = tmp.v3.set(camera.position.x - c.x, 0, camera.position.z - c.z);
+    if (toCam.lengthSq() < 1e-6) toCam.set(0, 0, 1);
+    toCam.normalize();
+    const landed = clampToArea(c.x + toCam.x * 0.62 * c.scale, c.z + toCam.z * 0.62 * c.scale, 2.3);
+    tr.land.set(landed.x, TREAT_REST_Y, landed.z);
+
+    // 포물선 초기 속도: land = start + v0*T + 0.5*g*T²
+    tr.v0
+      .copy(tr.land)
+      .sub(tr.start)
+      .add(tmp.v1.set(0, -0.5 * TREAT_GRAVITY * TREAT_FLIGHT * TREAT_FLIGHT, 0))
+      .divideScalar(TREAT_FLIGHT);
+
+    tr.active = true;
+    tr.t = 0;
+    tr.scale = 1;
+    tr.pos.copy(tr.start);
+    tr.vel.set(0, 0, 0);
+    tr.spin.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+
+    s.behavior = { kind: 'feed', phase: 'fly', t: 0, nom: 0, fromX: 0, fromZ: 0, toX: 0, toZ: 0 };
+    driver.current.excited = 1;
+    faceTowards(tr.land.x, tr.land.z);
+    setBusy(true);
+    sound.whoosh();
+  };
+
+  const startPlay = () => {
+    const s = sim.current;
+    const toy = s.toy;
+    const r = TOY_RADIUS[species];
+
+    // 화면 왼쪽/오른쪽 바깥에서 통통 튀며 굴러 들어와 펫 앞을 가로지르도록
+    // (휴대폰 세로 화면에서도 놀이가 화면 밖으로 벗어나지 않게 화면 좌표 기준으로 위치 결정)
+    const dir = Math.random() < 0.5 ? 1 : -1;
+    const start = groundFromScreen(dir * 1.15, -0.12, tmp.v1);
+    const destPoint = groundFromScreen(-dir * 0.4, -0.2, tmp.v2);
+    const dest = clampToArea(destPoint.x, destPoint.z, 2.2);
+    toy.pos.set(start.x, r + 0.45, start.z);
+    toy.vel.set((dest.x - toy.pos.x) * 1.2, 1.4, (dest.z - toy.pos.z) * 1.2);
+    toy.quat.identity();
+    toy.active = true;
+    toy.fading = false;
+    toy.scale = 1;
+
+    s.behavior = { kind: 'play', phase: 'watch', t: 0, round: 0, chaseTime: 0, booped: false };
+    driver.current.excited = 1;
+    setBusy(true);
+    sound.voice(species, 'call');
+  };
+
+  useEffect(() => {
+    if (!command || handledCommand.current === command.id) return;
+    handledCommand.current = command.id;
+    if (busyRef.current || sleepingRef.current) return;
+    if (command.type === 'feed') startFeed();
+    else startPlay();
+  }, [command]);
+
+  // 언마운트 시 골골송 정리
+  useEffect(
+    () => () => {
+      sound.stopPurr(0.1);
+    },
+    [],
+  );
+
+  /* =====================================================================
+   * 매 프레임
+   * ===================================================================== */
+  useFrame((_, delta) => {
+    const dt = Math.min(delta, 0.1);
+    const t = now();
+    const s = sim.current;
+    const d = driver.current;
+    const c = current.current;
+    const tg = target.current;
+    const b = s.behavior;
+    const damp = THREE.MathUtils.damp;
+
+    /* ---------- 기본 표정 (idle) ---------- */
+    const petting = t < s.pettingUntil;
+    if (b.kind === 'idle') {
+      d.sleep = sleepingRef.current && !petting ? 1 : 0;
+      d.happy = petting || t < s.happyUntil ? 1 : 0;
+      d.excited = petting ? 1 : 0;
+      d.run = 0;
+      d.chew = 0;
+      d.lookPitch = 0;
+      // 평소엔 카메라(사용자)를 살짝 바라봄
+      d.lookYaw = relativeYaw(camera.position.x, camera.position.z) * 0.55;
+    } else {
+      d.sleep = 0;
+    }
+
+    if (s.purring && t > s.pettingUntil + 0.25) {
+      s.purring = false;
+      sound.stopPurr();
+    }
+
+    /* ---------- Zzz ---------- */
+    if (d.sleep > 0.5) {
+      s.zTimer -= dt;
+      if (s.zTimer <= 0) {
+        s.zTimer = 1.15;
+        particles.current?.emit('z', headWorld(tmp.v1, 0.16).add(tmp.v2.set(0.1, 0, 0)), 1);
+      }
+    }
+
+    /* ---------- 간식 상태머신 ---------- */
+    const tr = s.treat;
+    if (b.kind === 'feed') {
+      b.t += dt;
+      switch (b.phase) {
+        case 'fly': {
+          const ft = Math.min(b.t, TREAT_FLIGHT);
+          tr.pos
+            .copy(tr.start)
+            .addScaledVector(tr.v0, ft)
+            .add(tmp.v1.set(0, 0.5 * TREAT_GRAVITY * ft * ft, 0));
+          tr.spin.x += dt * 9;
+          tr.spin.y += dt * 6;
+          d.lookYaw = relativeYaw(tr.pos.x, tr.pos.z);
+          d.lookPitch = -0.15;
+          if (b.t >= TREAT_FLIGHT) {
+            tr.pos.copy(tr.land);
+            tr.vel.copy(tr.v0).multiplyScalar(0.12);
+            tr.vel.y = 0.9;
+            sound.bounce(0.55);
+            b.phase = 'settle';
+            b.t = 0;
+          }
+          break;
+        }
+        case 'settle': {
+          tr.vel.y -= 9.8 * dt;
+          tr.pos.addScaledVector(tr.vel, dt);
+          if (tr.pos.y <= TREAT_REST_Y) {
+            tr.pos.y = TREAT_REST_Y;
+            tr.vel.y = Math.abs(tr.vel.y) > 0.4 ? -tr.vel.y * 0.3 : 0;
+            tr.vel.x *= 0.6;
+            tr.vel.z *= 0.6;
+          }
+          // 바닥에 눕도록 회전 정리
+          tr.spin.x = damp(tr.spin.x, Math.round(tr.spin.x / Math.PI) * Math.PI, 10, dt);
+          tr.spin.z = damp(tr.spin.z, 0, 10, dt);
+          d.lookYaw = relativeYaw(tr.pos.x, tr.pos.z);
+          d.lookPitch = 0.25;
+          if (b.t > 0.35) {
+            // 간식 쪽으로 폴짝!
+            const dx = tr.pos.x - c.x;
+            const dz = tr.pos.z - c.z;
+            const dist = Math.hypot(dx, dz);
+            const reach = MOUTH_REACH * c.scale;
+            b.fromX = c.x;
+            b.fromZ = c.z;
+            if (dist > reach) {
+              b.toX = tr.pos.x - (dx / dist) * reach;
+              b.toZ = tr.pos.z - (dz / dist) * reach;
+            } else {
+              b.toX = c.x;
+              b.toZ = c.z;
+            }
+            faceTowards(tr.pos.x, tr.pos.z);
+            sound.voice(species, 'happy');
+            b.phase = 'hop';
+            b.t = 0;
+          }
+          break;
+        }
+        case 'hop': {
+          const p = Math.min(1, b.t / 0.45);
+          const e = easeInOut(p);
+          tg.x = THREE.MathUtils.lerp(b.fromX, b.toX, e);
+          tg.z = THREE.MathUtils.lerp(b.fromZ, b.toZ, e);
+          c.hop = Math.sin(Math.PI * p) * 0.24 * c.scale;
+          d.lookYaw = relativeYaw(tr.pos.x, tr.pos.z) * 0.5;
+          d.lookPitch = 0.1;
+          if (p >= 1) {
+            c.hop = 0;
+            b.phase = 'chew';
+            b.t = 0;
+            b.nom = 0;
+          }
+          break;
+        }
+        case 'chew': {
+          d.chew = 1;
+          d.lookYaw = 0;
+          d.lookPitch = 0;
+          const nomTimes = [0.12, 0.58, 1.04];
+          if (b.nom < nomTimes.length && b.t >= nomTimes[b.nom]) {
+            b.nom += 1;
+            sound.nom();
+            tr.scale = 1 - b.nom / nomTimes.length;
+            particles.current?.emit('sparkle', tmp.v1.copy(tr.pos).setY(0.08), 2);
+          }
+          if (b.t >= 1.45) {
+            tr.active = false;
+            d.chew = 0;
+            d.happy = 1;
+            particles.current?.emit('sparkle', headWorld(tmp.v1, 0.05), 14);
+            sound.sparkle();
+            callbacks.current.onActionComplete?.('feed');
+            b.phase = 'happy';
+            b.t = 0;
+          }
+          break;
+        }
+        case 'happy': {
+          d.happy = 1;
+          d.lookYaw = relativeYaw(camera.position.x, camera.position.z) * 0.6;
+          if (b.t >= 1.1) {
+            s.happyUntil = t + 0.3;
+            finishBehavior();
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    /* ---------- 놀이 상태머신 ---------- */
+    const toy = s.toy;
+    if (b.kind === 'play') {
+      b.t += dt;
+      const r = TOY_RADIUS[species];
+      switch (b.phase) {
+        case 'watch': {
+          d.lookYaw = relativeYaw(toy.pos.x, toy.pos.z);
+          d.excited = 1;
+          if (b.t > 0.45) {
+            b.phase = 'chase';
+            b.t = 0;
+          }
+          break;
+        }
+        case 'chase': {
+          b.chaseTime += dt;
+          d.run = 1;
+          const dx = toy.pos.x - c.x;
+          const dz = toy.pos.z - c.z;
+          const dist = Math.hypot(dx, dz);
+          const reach = MOUTH_REACH * c.scale + r;
+          const toySpeed = Math.hypot(toy.vel.x, toy.vel.z);
+          faceTowards(toy.pos.x, toy.pos.z);
+          d.lookYaw = 0;
+          if (dist > reach + 0.02) {
+            const speed = Math.max(1.3, 1.75 * c.scale);
+            const step = Math.min(speed * dt, dist - reach);
+            const next = clampToArea(tg.x + (dx / dist) * step, tg.z + (dz / dist) * step);
+            tg.x = next.x;
+            tg.z = next.z;
+          }
+          const close = dist <= reach + 0.06;
+          if ((close && toySpeed < 1.6 && toy.pos.y < r + 0.15) || b.chaseTime > 7) {
+            b.phase = 'boop';
+            b.t = 0;
+            b.booped = false;
+            d.run = 0;
+          }
+          break;
+        }
+        case 'boop': {
+          d.run = 0;
+          d.lookPitch = b.t < 0.22 ? 0.6 : 0;
+          if (!b.booped && b.t >= 0.16) {
+            // 코로 툭!
+            b.booped = true;
+            b.round += 1;
+            const facing = target.current.rotationY;
+            const sideKick = (Math.random() - 0.5) * 0.9;
+            toy.vel.set(Math.sin(facing + sideKick) * 1.9, 1.7, Math.cos(facing + sideKick) * 1.9);
+            sound.boop();
+            particles.current?.emit('sparkle', tmp.v1.copy(toy.pos), 6);
+          }
+          if (b.t >= 0.5) {
+            if (b.round < 2) {
+              b.phase = 'chase';
+              b.t = 0;
+              b.chaseTime = 0;
+            } else {
+              b.phase = 'celebrate';
+              b.t = 0;
+              sound.voice(species, 'happy');
+              particles.current?.emit('heart', headWorld(tmp.v1, 0.1), 3);
+            }
+          }
+          break;
+        }
+        case 'celebrate': {
+          d.happy = 1;
+          d.run = 0;
+          d.excited = 1;
+          d.lookYaw = relativeYaw(camera.position.x, camera.position.z) * 0.6;
+          c.hop = b.t < 1 ? Math.abs(Math.sin((Math.PI * b.t) / 0.5)) * 0.16 * c.scale : 0;
+          if (b.t >= 1.5) {
+            c.hop = 0;
+            toy.fading = true;
+            callbacks.current.onActionComplete?.('play');
+            s.happyUntil = t + 0.4;
+            finishBehavior();
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    /* ---------- 장난감 물리 (통통 튀고 굴러가기) ---------- */
+    if (toy.active) {
+      const r = TOY_RADIUS[species];
+      toy.vel.y += TOY_GRAVITY * dt;
+      toy.pos.addScaledVector(toy.vel, dt);
+
+      const onGround = toy.pos.y <= r + 0.0005;
+      if (toy.pos.y < r) {
+        toy.pos.y = r;
+        if (toy.vel.y < -0.55) {
+          sound.bounce(Math.min(1, -toy.vel.y / 4.5));
+          toy.vel.y = -toy.vel.y * TOY_RESTITUTION;
+        } else {
+          toy.vel.y = 0;
+        }
+      }
+      if (onGround) {
+        const friction = Math.exp(-1.25 * dt);
+        toy.vel.x *= friction;
+        toy.vel.z *= friction;
+      }
+
+      // 화면 가장자리에 보이지 않는 벽: 화면 밖으로 나가려 하면 튕겨 돌아옴
+      tmp.ndc.copy(toy.pos).project(camera);
+      tmp.right.set(1, 0, 0).applyQuaternion(camera.quaternion).setY(0).normalize();
+      tmp.forward.set(0, 0, -1).applyQuaternion(camera.quaternion).setY(0).normalize();
+      const vr = toy.vel.x * tmp.right.x + toy.vel.z * tmp.right.z;
+      if ((tmp.ndc.x > 0.8 && vr > 0) || (tmp.ndc.x < -0.8 && vr < 0)) {
+        toy.vel.x -= 1.6 * vr * tmp.right.x;
+        toy.vel.z -= 1.6 * vr * tmp.right.z;
+      }
+      const vf = toy.vel.x * tmp.forward.x + toy.vel.z * tmp.forward.z;
+      if ((tmp.ndc.y < -0.34 && vf < 0) || (tmp.ndc.y > 0.14 && vf > 0)) {
+        toy.vel.x -= 1.6 * vf * tmp.forward.x;
+        toy.vel.z -= 1.6 * vf * tmp.forward.z;
+      }
+
+      // 이동 영역 바깥으로 나가면 벽에 튕기듯 반사
+      const len = Math.hypot(toy.pos.x, toy.pos.z);
+      if (len > TOY_BOUNDS) {
+        const nx = toy.pos.x / len;
+        const nz = toy.pos.z / len;
+        const vn = toy.vel.x * nx + toy.vel.z * nz;
+        if (vn > 0) {
+          toy.vel.x -= 1.6 * vn * nx;
+          toy.vel.z -= 1.6 * vn * nz;
+        }
+      }
+
+      // 굴러가는 회전: 회전축 = 위쪽 × 진행 방향
+      const speed = Math.hypot(toy.vel.x, toy.vel.z);
+      if (speed > 1e-4) {
+        tmp.axis.set(toy.vel.z, 0, -toy.vel.x).normalize();
+        tmp.q.setFromAxisAngle(tmp.axis, (speed * dt) / r);
+        toy.quat.premultiply(tmp.q);
+      }
+
+      if (toy.fading) {
+        toy.scale = damp(toy.scale, 0, 6, dt);
+        if (toy.scale < 0.02) {
+          toy.active = false;
+          toy.fading = false;
+        }
+      }
+    }
+
+    const toyMesh = toyRef.current;
+    if (toyMesh) {
+      toyMesh.visible = toy.active;
+      if (toy.active) {
+        toyMesh.position.copy(toy.pos);
+        toyMesh.quaternion.copy(toy.quat);
+        toyMesh.scale.setScalar(Math.max(0.0001, toy.scale));
+      }
+    }
+
+    const treatMesh = treatRef.current;
+    if (treatMesh) {
+      treatMesh.visible = tr.active;
+      if (tr.active) {
+        treatMesh.position.copy(tr.pos);
+        treatMesh.rotation.copy(tr.spin);
+        // 한 입 먹을 때마다 작아지다가 다 먹으면 사라짐
+        treatMesh.scale.setScalar(tr.scale > 0 ? 0.3 + 0.7 * tr.scale : 0.0001);
+      }
+    }
+
+    /* ---------- 펫 변환 적용 (목표값을 부드럽게 따라감) ---------- */
+    c.x = damp(c.x, tg.x, 14, dt);
+    c.z = damp(c.z, tg.z, 14, dt);
+    c.scale = damp(c.scale, tg.scale, 12, dt);
+    c.rotationY = damp(c.rotationY, tg.rotationY, b.kind === 'play' ? 9 : 12, dt);
+    c.lift = damp(c.lift, liftedRef.current ? 1 : 0, 10, dt);
+
+    const pet = petRef.current;
+    if (pet) {
+      pet.position.set(c.x, c.lift * LIFT_HEIGHT * c.scale + c.hop, c.z);
+      pet.rotation.y = c.rotationY;
+      pet.scale.setScalar(c.scale);
+    }
+  });
+
+  return (
+    <>
+      <group ref={petRef}>
+        <PetModel species={species} glbUrl={profile.glbUrl} lifted={lifted} driver={driver} />
+      </group>
+      <Treat3D ref={treatRef} species={species} />
+      <Toy3D ref={toyRef} species={species} />
+      <Particles ref={particles} />
+    </>
+  );
+}

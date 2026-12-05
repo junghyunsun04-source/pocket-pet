@@ -1,0 +1,311 @@
+import type { ReactNode } from 'react';
+import {
+  Aperture,
+  Bone,
+  Camera,
+  CameraOff,
+  Cat,
+  Dog,
+  Drumstick,
+  Fish,
+  Hand,
+  Heart,
+  Loader2,
+  Moon,
+  Move,
+  RotateCcw,
+  Share2,
+  Sun,
+  Volleyball,
+  Volume2,
+  VolumeX,
+  Zap,
+  ZoomIn,
+} from 'lucide-react';
+import type { CameraStatus, PetProfile, PetStats, SceneMode, SleepReason, StatKey } from '../types/pet';
+import { STAT_LABEL } from '../types/pet';
+
+interface HUDProps {
+  profile: PetProfile;
+  mode: SceneMode;
+  cameraStatus: CameraStatus;
+  stats: PetStats;
+  titles: [string, string];
+  mood: string;
+  sleepReason: SleepReason;
+  busy: boolean;
+  muted: boolean;
+  showHint: boolean;
+  toast: string | null;
+  onResetPosition: () => void;
+  onToggleCamera: () => void;
+  onToggleMute: () => void;
+  onChangePet: () => void;
+  onFeed: () => void;
+  onPlay: () => void;
+  onPhotoCard: () => void;
+  onShare: () => void;
+  onWake: () => void;
+}
+
+/** 글래스모피즘 공통 스타일 */
+const GLASS =
+  'border border-white/50 bg-white/30 shadow-[0_8px_32px_-8px_rgba(59,47,53,0.35)] backdrop-blur-xl backdrop-saturate-150';
+
+/* =====================================================================
+ * 상단: 스탯 미니 게이지
+ * ===================================================================== */
+const STAT_STYLE: Record<StatKey, { icon: typeof Heart; color: string; track: string }> = {
+  hunger: { icon: Drumstick, color: '#FF9F5A', track: 'from-[#FFC27A] to-[#FF8E5A]' },
+  happiness: { icon: Heart, color: '#FF6F9C', track: 'from-[#FFA3C4] to-[#FF6F9C]' },
+  energy: { icon: Zap, color: '#5CC8A8', track: 'from-[#9BE7CF] to-[#4FC3A1]' },
+};
+
+function MiniGauge({ stat, value }: { stat: StatKey; value: number }) {
+  const { icon: Icon, color, track } = STAT_STYLE[stat];
+  const v = Math.round(value);
+  const low = v < 25;
+  return (
+    <div className="flex items-center gap-1.5" aria-label={`${STAT_LABEL[stat]} ${v}`}>
+      <Icon className={`h-3.5 w-3.5 shrink-0 ${low ? 'animate-pulse' : ''}`} style={{ color }} strokeWidth={2.6} fill={stat === 'happiness' ? color : 'none'} />
+      <span className="w-[30px] shrink-0 text-[10px] font-bold text-pet-ink/60">{STAT_LABEL[stat]}</span>
+      <div className="h-[7px] flex-1 overflow-hidden rounded-full bg-pet-ink/10">
+        <div
+          className={`h-full rounded-full bg-gradient-to-r ${low ? 'from-[#FF8A8A] to-[#FF5C6C]' : track} transition-[width] duration-700 ease-out`}
+          style={{ width: `${Math.max(3, v)}%` }}
+        />
+      </div>
+      <span className={`w-6 shrink-0 text-right text-[10px] font-extrabold tabular-nums ${low ? 'text-[#FF5C6C]' : 'text-pet-ink/70'}`}>
+        {v}
+      </span>
+    </div>
+  );
+}
+
+/* =====================================================================
+ * 우측 상단 아이콘 버튼
+ * ===================================================================== */
+function IconButton({
+  label,
+  onClick,
+  active = false,
+  disabled = false,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  active?: boolean;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      disabled={disabled}
+      className={`flex h-11 w-11 items-center justify-center rounded-full transition active:scale-90 disabled:opacity-60 ${
+        active ? 'border border-white/60 bg-pet-coral/90 text-white shadow-glow backdrop-blur-xl' : `${GLASS} text-pet-ink`
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+/* =====================================================================
+ * 하단 플로팅 액션 버튼
+ * ===================================================================== */
+function ActionButton({
+  label,
+  onClick,
+  gradient,
+  dimmed = false,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  gradient: string;
+  dimmed?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      className={`group flex h-[74px] w-[70px] flex-col items-center justify-center gap-1 rounded-[26px] ${GLASS} transition active:scale-90 ${
+        dimmed ? 'opacity-55' : ''
+      }`}
+    >
+      <span
+        className={`flex h-10 w-10 items-center justify-center rounded-[16px] bg-gradient-to-br ${gradient} text-white shadow-md transition group-active:scale-95`}
+      >
+        {children}
+      </span>
+      <span className="text-[11px] font-bold leading-none text-pet-ink/80">{label}</span>
+    </button>
+  );
+}
+
+/* =====================================================================
+ * HUD
+ * ===================================================================== */
+export function HUD({
+  profile,
+  mode,
+  cameraStatus,
+  stats,
+  titles,
+  mood,
+  sleepReason,
+  busy,
+  muted,
+  showHint,
+  toast,
+  onResetPosition,
+  onToggleCamera,
+  onToggleMute,
+  onChangePet,
+  onFeed,
+  onPlay,
+  onPhotoCard,
+  onShare,
+  onWake,
+}: HUDProps) {
+  const SpeciesIcon = profile.species === 'dog' ? Dog : Cat;
+  const TreatIcon = profile.species === 'dog' ? Bone : Fish;
+  const cameraOn = mode === 'camera';
+  const requesting = cameraStatus === 'requesting';
+  const sleeping = sleepReason !== null;
+
+  return (
+    <div className="pointer-events-none absolute inset-0 z-20">
+      {/* ================= 상단 ================= */}
+      <div className="flex items-start justify-between gap-3 px-3.5 pt-[max(12px,env(safe-area-inset-top))]">
+        {/* 유리 이름표 + 해시태그 + 미니 게이지 */}
+        <div className={`pointer-events-auto w-[min(250px,64vw)] rounded-[26px] p-3 ${GLASS}`}>
+          <button type="button" onClick={onChangePet} className="flex w-full min-w-0 items-center gap-2.5 text-left transition active:scale-[0.98]">
+            <span className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-[14px] bg-gradient-to-br from-pet-peach to-pet-coral shadow-md">
+              <SpeciesIcon className="h-5 w-5 text-white" strokeWidth={2.4} />
+              {sleeping && (
+                <span className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#8F7BFF] shadow">
+                  <Moon className="h-3 w-3 text-white" fill="currentColor" />
+                </span>
+              )}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[16px] font-extrabold leading-tight text-pet-ink">{profile.name}</span>
+              <span className="block truncate text-[11px] font-medium leading-tight text-pet-ink/60">{mood}</span>
+            </span>
+          </button>
+
+          <div className="mt-2 flex flex-wrap gap-1">
+            {titles.map((title) => (
+              <span
+                key={title}
+                className="rounded-full border border-white/60 bg-white/45 px-2 py-[3px] text-[10.5px] font-bold leading-none text-pet-coral"
+              >
+                {title}
+              </span>
+            ))}
+          </div>
+
+          <div className="mt-2.5 space-y-1.5">
+            <MiniGauge stat="hunger" value={stats.hunger} />
+            <MiniGauge stat="happiness" value={stats.happiness} />
+            <MiniGauge stat="energy" value={stats.energy} />
+          </div>
+        </div>
+
+        {/* 우측 상단 컨트롤 */}
+        <div className="pointer-events-auto flex flex-col items-end gap-2">
+          <IconButton label="위치 초기화" onClick={onResetPosition}>
+            <RotateCcw className="h-[18px] w-[18px]" strokeWidth={2.5} />
+          </IconButton>
+          <IconButton label={cameraOn ? '카메라 끄기 (스튜디오 모드)' : '카메라 켜기'} onClick={onToggleCamera} active={cameraOn} disabled={requesting}>
+            {requesting ? (
+              <Loader2 className="h-[18px] w-[18px] animate-spin" />
+            ) : cameraOn ? (
+              <Camera className="h-[18px] w-[18px]" strokeWidth={2.5} />
+            ) : (
+              <CameraOff className="h-[18px] w-[18px]" strokeWidth={2.5} />
+            )}
+          </IconButton>
+          <IconButton label={muted ? '소리 켜기' : '소리 끄기'} onClick={onToggleMute}>
+            {muted ? <VolumeX className="h-[18px] w-[18px]" strokeWidth={2.5} /> : <Volume2 className="h-[18px] w-[18px]" strokeWidth={2.5} />}
+          </IconButton>
+        </div>
+      </div>
+
+      {/* ================= 토스트 ================= */}
+      {toast && (
+        <div className="absolute inset-x-0 top-[calc(max(12px,env(safe-area-inset-top))+178px)] flex justify-center px-6">
+          <div
+            key={toast}
+            className="animate-fade-up rounded-full border border-white/20 bg-pet-ink/75 px-4 py-2 text-center text-[13px] font-semibold text-white shadow-soft backdrop-blur-xl"
+          >
+            {toast}
+          </div>
+        </div>
+      )}
+
+      {/* ================= 하단 ================= */}
+      <div className="absolute inset-x-0 bottom-0 flex flex-col items-center gap-2.5 px-4 pb-[max(16px,env(safe-area-inset-bottom))]">
+        {/* 수면 중: 깨우기 */}
+        {sleeping && (
+          <div className={`pointer-events-auto flex animate-fade-up items-center gap-3 rounded-full py-1.5 pl-4 pr-1.5 ${GLASS}`}>
+            <Moon className="h-4 w-4 text-[#8F7BFF]" fill="currentColor" />
+            <span className="text-[12.5px] font-bold text-pet-ink/80">
+              {sleepReason === 'night' ? '밤이라 쿨쿨 자는 중' : '지쳐서 쿨쿨 자는 중'}
+            </span>
+            <button
+              type="button"
+              onClick={onWake}
+              className="flex items-center gap-1 rounded-full bg-gradient-to-r from-[#FFC94D] to-[#FF9F5A] px-3.5 py-2 text-[12.5px] font-extrabold text-white shadow-md transition active:scale-95"
+            >
+              <Sun className="h-4 w-4" strokeWidth={2.6} />
+              깨우기
+            </button>
+          </div>
+        )}
+
+        {/* 제스처 안내 */}
+        {!sleeping && (
+          <div
+            className={`flex items-center gap-3 rounded-full px-4 py-2 text-[11px] font-bold text-pet-ink/70 transition-all duration-500 ${GLASS} ${
+              showHint ? 'translate-y-0 opacity-100' : 'translate-y-3 opacity-0'
+            }`}
+          >
+            <span className="flex items-center gap-1">
+              <Hand className="h-3.5 w-3.5 text-pet-coral" /> 문지르면 쓰다듬기
+            </span>
+            <span className="flex items-center gap-1">
+              <Move className="h-3.5 w-3.5 text-pet-coral" /> 꾹 눌러 옮기기
+            </span>
+            <span className="flex items-center gap-1">
+              <ZoomIn className="h-3.5 w-3.5 text-pet-coral" /> 두 손가락
+            </span>
+          </div>
+        )}
+
+        {/* 플로팅 액션 버튼 4개 */}
+        <div className="pointer-events-auto flex items-end justify-center gap-2.5">
+          <ActionButton label="간식" onClick={onFeed} gradient="from-[#FFC27A] to-[#FF8E5A]" dimmed={sleeping || busy}>
+            <TreatIcon className="h-5 w-5" strokeWidth={2.5} />
+          </ActionButton>
+          <ActionButton label="놀기" onClick={onPlay} gradient="from-[#FFA3C4] to-[#FF6F9C]" dimmed={sleeping || busy}>
+            <Volleyball className="h-5 w-5" strokeWidth={2.5} />
+          </ActionButton>
+          <ActionButton label="포토카드" onClick={onPhotoCard} gradient="from-[#C9B8F5] to-[#9C86F0]">
+            <Aperture className="h-5 w-5" strokeWidth={2.5} />
+          </ActionButton>
+          <ActionButton label="공유" onClick={onShare} gradient="from-[#9BE7CF] to-[#4FC3A1]">
+            <Share2 className="h-5 w-5" strokeWidth={2.5} />
+          </ActionButton>
+        </div>
+      </div>
+    </div>
+  );
+}
