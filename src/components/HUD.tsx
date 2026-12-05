@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import type { CameraStatus, PetProfile, PetStats, SceneMode, SleepReason, StatKey } from '../types/pet';
 import type { RealARSupport } from '../lib/realAR';
+import type { XR8Tracking } from '../lib/xr8';
 import { josa } from '../lib/josa';
 import { STAT_LABEL } from '../types/pet';
 
@@ -55,8 +56,12 @@ interface HUDProps {
   realAR: RealARSupport;
   /** 아이폰 AR Quick Look 모델 준비 중 */
   realARPreparing: boolean;
-  /** WebXR 실제 공간 AR 진행 중 */
+  /** 실제 공간 AR 진행 중 (WebXR 또는 8th Wall) */
   xrActive: boolean;
+  /** 8th Wall 엔진 공간 인식 상태 (WebXR 이면 'normal') */
+  arTracking: XR8Tracking;
+  /** 8th Wall 엔진 사용 중 (저작권 고지 표시용) */
+  usingXR8: boolean;
   xrPlaced: boolean;
   xrSurfaceFound: boolean;
   onRealAR: () => void;
@@ -192,6 +197,8 @@ export function HUD({
   realAR,
   realARPreparing,
   xrActive,
+  arTracking,
+  usingXR8,
   xrPlaced,
   xrSurfaceFound,
   onRealAR,
@@ -298,10 +305,18 @@ export function HUD({
           <div className={`pointer-events-auto flex animate-fade-up flex-col items-center gap-1 rounded-[22px] px-5 py-3 text-center ${GLASS}`}>
             <span className="flex items-center gap-1.5 text-[13px] font-extrabold text-pet-ink">
               <Scan className={`h-4 w-4 ${xrSurfaceFound ? 'text-pet-coral' : 'animate-pulse text-pet-ink/60'}`} strokeWidth={2.6} />
-              {xrSurfaceFound ? '동그라미가 보이면 화면을 톡!' : '바닥이나 책상을 천천히 비춰 주세요'}
+              {arTracking !== 'normal'
+                ? '주변 공간을 인식하는 중…'
+                : xrSurfaceFound
+                  ? '동그라미가 보이면 화면을 톡!'
+                  : '바닥이나 책상을 천천히 비춰 주세요'}
             </span>
             <span className="text-[11px] font-medium text-pet-ink/55">
-              {xrSurfaceFound ? `${josa(profile.name, '이/가')} 그 자리에 나타나요` : '폰을 살짝 좌우로 움직이면 더 빨리 찾아요'}
+              {arTracking !== 'normal'
+                ? '폰을 들고 천천히 좌우로 한 뼘쯤 움직여 주세요'
+                : xrSurfaceFound
+                  ? `${josa(profile.name, '이/가')} 그 자리에 나타나요`
+                  : '무늬가 있는 바닥·책상일수록 더 잘 찾아요'}
             </span>
           </div>
         )}
@@ -325,8 +340,17 @@ export function HUD({
             <span className="flex h-7 w-7 items-center justify-center rounded-full bg-white/25">
               {realARPreparing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Scan className="h-4 w-4" strokeWidth={2.6} />}
             </span>
-            {realARPreparing ? '실제 공간 준비 중…' : realAR === 'webxr' ? '실제 바닥·책상에 놓기' : '실제 공간에 꺼내 놓기 (아이폰 AR)'}
+            {realARPreparing
+              ? 'AR 엔진 준비 중…'
+              : realAR === 'quicklook'
+                ? '실제 공간에 꺼내 놓기 (아이폰 AR)'
+                : '실제 바닥·책상에 놓기 (AR)'}
           </button>
+        )}
+        {usingXR8 && (
+          <span className="pointer-events-none text-[9.5px] font-medium text-white/70 drop-shadow">
+            AR 엔진: 8th Wall Engine © Niantic Spatial, Inc.
+          </span>
         )}
 
         {/* 수면 중: 깨우기 */}

@@ -81,6 +81,8 @@ interface Options {
   handlers: MutableRefObject<PetGestureHandlers>;
   /** 크기 조절 범위 (실제 공간 AR 에서는 미터 단위로 작아짐) */
   scaleRange?: MutableRefObject<[number, number]>;
+  /** 이동 반경 (실제 공간 AR 에서는 미터 단위로 작아짐) */
+  moveRadius?: MutableRefObject<number>;
 }
 
 /**
@@ -91,7 +93,7 @@ interface Options {
  *  - 두 손가락 핀치 / 휠         : 크기 0.5 ~ 2.0배
  *  - 두 손가락 비틀기 / 우클릭   : Y축 회전
  */
-export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, scaleRange }: Options): void {
+export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, scaleRange, moveRadius }: Options): void {
   useEffect(() => {
     const el = gl.domElement;
     const raycaster = new THREE.Raycaster();
@@ -250,7 +252,7 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, 
               if (now.type === 'drag') {
                 const ground = groundAt(p.x, p.y);
                 if (ground) {
-                  const next = clampToArea(ground.x + now.offsetX, ground.z + now.offsetZ);
+                  const next = clampToArea(ground.x + now.offsetX, ground.z + now.offsetZ, moveRadius?.current ?? PET_MOVE_RADIUS);
                   t.x = next.x;
                   t.z = next.z;
                 }
@@ -282,7 +284,7 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, 
         case 'drag': {
           const g = groundAt(p.x, p.y);
           if (!g) return;
-          const next = clampToArea(g.x + gesture.offsetX, g.z + gesture.offsetZ);
+          const next = clampToArea(g.x + gesture.offsetX, g.z + gesture.offsetZ, moveRadius?.current ?? PET_MOVE_RADIUS);
           t.x = next.x;
           t.z = next.z;
           break;
@@ -363,5 +365,5 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, 
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('contextmenu', onContextMenu);
     };
-  }, [gl, camera, petRef, target, busyRef, handlers, scaleRange]);
+  }, [gl, camera, petRef, target, busyRef, handlers, scaleRange, moveRadius]);
 }

@@ -36,11 +36,18 @@ export async function requestOrientationPermission(): Promise<OrientationPermiss
   }
 
   const DOE = DeviceOrientationEvent as DeviceOrientationEventWithPermission;
+  const DME = (typeof DeviceMotionEvent !== 'undefined' ? DeviceMotionEvent : undefined) as
+    | (typeof DeviceMotionEvent & { requestPermission?: () => Promise<'granted' | 'denied'> })
+    | undefined;
 
   if (typeof DOE.requestPermission === 'function') {
+    // 실제 공간 AR(8th Wall SLAM)은 방향 + 가속도(모션) 둘 다 필요 → 같은 제스처 안에서 둘 다 요청
+    const orientationRequest = DOE.requestPermission();
+    const motionRequest =
+      DME && typeof DME.requestPermission === 'function' ? DME.requestPermission() : Promise.resolve('granted' as const);
     try {
-      const result = await DOE.requestPermission();
-      return result === 'granted' ? 'granted' : 'denied';
+      const [orientation, motion] = await Promise.all([orientationRequest, motionRequest.catch(() => 'denied' as const)]);
+      return orientation === 'granted' && motion === 'granted' ? 'granted' : 'denied';
     } catch {
       // 사용자 제스처 밖에서 호출되었거나, 비보안(http) 컨텍스트인 경우
       return 'denied';

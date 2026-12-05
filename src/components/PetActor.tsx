@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
-import type { PetActionType, PetAnimDriver, PetCommand, PetProfile, PetTransform } from '../types/pet';
-import { DEFAULT_PET_TRANSFORM, PET_SCALE_MAX, PET_SCALE_MIN, createAnimDriver } from '../types/pet';
+import type { PetActionType, PetAnimDriver, PetCommand, PetProfile, PetStats, PetTransform } from '../types/pet';
+import { DEFAULT_PET_TRANSFORM, INITIAL_STATS, PET_MOVE_RADIUS, PET_SCALE_MAX, PET_SCALE_MIN, createAnimDriver } from '../types/pet';
 import { petRegistry } from '../lib/petRegistry';
 import { clampToArea, usePetGestures, wrapAngle, type PetGestureHandlers } from '../hooks/usePetGestures';
 import { sound } from '../utils/sound';
@@ -50,6 +50,8 @@ export interface PetActorProps {
   unit?: number;
   /** true 면 펫을 숨기고 조작도 잠금 (AR 에서 바닥을 찾기 전) */
   hidden?: boolean;
+  /** 현재 스탯 — 자율 행동 성향(배고프면 다가오고, 졸리면 엎드리고…)에 사용 */
+  stats?: PetStats;
 }
 
 type FeedPhase = 'fly' | 'settle' | 'hop' | 'chew' | 'happy';
@@ -58,7 +60,23 @@ type PlayPhase = 'watch' | 'chase' | 'boop' | 'celebrate';
 type Behavior =
   | { kind: 'idle' }
   | { kind: 'feed'; phase: FeedPhase; t: number; nom: number; fromX: number; fromZ: number; toX: number; toZ: number }
-  | { kind: 'play'; phase: PlayPhase; t: number; round: number; chaseTime: number; booped: boolean };
+  | { kind: 'play'; phase: PlayPhase; t: number; round: number; chaseTime: number; booped: boolean }
+  | {
+      kind: 'auto';
+      act: AutoAct;
+      t: number;
+      dur: number;
+      tx: number;
+      tz: number;
+      cx: number;
+      cz: number;
+      angle: number;
+      cue: number;
+      arrivedAt: number;
+    };
+
+/** 혼자 하는 행동들 */
+type AutoAct = 'wander' | 'sniff' | 'lie' | 'look' | 'chase' | 'zoomies' | 'come' | 'bow';
 
 const now = () => performance.now() / 1000;
 const easeInOut = (x: number) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
@@ -75,6 +93,7 @@ export function PetActor({
   onBusyChange,
   unit = 1,
   hidden = false,
+  stats = INITIAL_STATS,
 }: PetActorProps) {
   const gl = useThree((s) => s.gl);
   const camera = useThree((s) => s.camera);
@@ -99,6 +118,11 @@ export function PetActor({
   const scaleRange = useRef<[number, number]>([PET_SCALE_MIN * unit, PET_SCALE_MAX * unit]);
   /** 속도·충격량 배율 (작은 세계일수록 조금 느리게) */
   const k = Math.sqrt(unit);
+  /** 펫이 돌아다닐 수 있는 반경 (실제 공간 AR 에서는 약 0.67m) */
+  const moveRadius = useRef(PET_MOVE_RADIUS * unit);
+  const R = moveRadius.current;
+  const statsRef = useRef(stats);
+  statsRef.current = stats;
   const [lifted, setLifted] = useState(false);
   const liftedRef = useRef(false);
 
@@ -116,6 +140,9 @@ export function PetActor({
     wokeThisGesture: false,
     purring: false,
     zTimer: 0.4,
+    autoNext: now() + 3.5,
+    lastTouch: 0,
+    lastAuto: '' as AutoAct | '',
     treat: {
       active: false,
       t: 0,
@@ -200,9 +227,22 @@ export function PetActor({
     d.chew = 0;
     d.lookPitch = 0;
     d.excited = 0;
+    d.gait = 18;
+    d.lie = 0;
+    d.bow = 0;
     current.current.hop = 0;
-    sim.current.behavior = { kind: 'idle' };
+    const s = sim.current;
+    s.behavior = { kind: 'idle' };
+    // 다음 자율 행동까지 잠깐 쉬기 (지쳤으면 더 오래)
+    s.autoNext = now() + (statsRef.current.energy < 35 ? 5 + Math.random() * 4 : 2.5 + Math.random() * 3.5);
     setBusy(false);
+  };
+
+  /** 사용자가 만지면 하던 자율 행동을 멈추고 사용자에게 집중 */
+  const interruptAuto = () => {
+    const s = sim.current;
+    s.lastTouch = now();
+    if (s.behavior.kind === 'auto') finishBehavior();
   };
 
   const abortBehavior = () => {
@@ -221,8 +261,9 @@ export function PetActor({
       liftedRef.current = value;
       setLifted(value);
     },
-    onManipulateStart: () => undefined,
+    onManipulateStart: () => interruptAuto(),
     onTap: () => {
+      interruptAuto();
       const s = sim.current;
       s.happyUntil = now() + 0.7;
       particles.current?.emit('heart', headWorld(tmp.v1, 0.12), 1);
@@ -230,6 +271,7 @@ export function PetActor({
       sound.voice(species, 'happy');
     },
     onStroke: (first) => {
+      interruptAuto();
       const s = sim.current;
       const t = now();
       if (first) {
@@ -260,7 +302,7 @@ export function PetActor({
   });
   // species 는 펫이 바뀌면 AR 씬이 새로 마운트되므로 최초 값으로 충분
 
-  usePetGestures({ gl, camera, petRef, target, busyRef: lockRef, handlers, scaleRange });
+  usePetGestures({ gl, camera, petRef, target, busyRef: lockRef, handlers, scaleRange, moveRadius });
 
   /* ---------- 외부(USDZ 내보내기 등)에서 펫 오브젝트를 참조할 수 있게 등록 ---------- */
   useEffect(() => {
@@ -313,7 +355,7 @@ export function PetActor({
     const toCam = tmp.v3.set(camera.position.x - c.x, 0, camera.position.z - c.z);
     if (toCam.lengthSq() < 1e-6) toCam.set(0, 0, 1);
     toCam.normalize();
-    const landed = clampToArea(c.x + toCam.x * 0.62 * c.scale, c.z + toCam.z * 0.62 * c.scale, 2.3);
+    const landed = clampToArea(c.x + toCam.x * 0.62 * c.scale, c.z + toCam.z * 0.62 * c.scale, R * 1.1);
     tr.land.set(landed.x, TREAT_REST_Y * unit, landed.z);
 
     // 포물선 초기 속도: land = start + v0*T + 0.5*g*T²
@@ -347,7 +389,7 @@ export function PetActor({
     const dir = Math.random() < 0.5 ? 1 : -1;
     const start = groundFromScreen(dir * 1.15, -0.12, tmp.v1);
     const destPoint = groundFromScreen(-dir * 0.4, -0.2, tmp.v2);
-    const dest = clampToArea(destPoint.x, destPoint.z, 2.2);
+    const dest = clampToArea(destPoint.x, destPoint.z, R);
     toy.pos.set(start.x, r + 0.45 * unit, start.z);
     toy.vel.set((dest.x - toy.pos.x) * 1.2, 1.4 * k, (dest.z - toy.pos.z) * 1.2);
     toy.quat.identity();
@@ -361,10 +403,123 @@ export function PetActor({
     sound.voice(species, 'call');
   };
 
+  /* ---------- 자율 행동 고르기: 스탯·성향에 따라 확률적으로 ---------- */
+  const pickAutoAct = (): AutoAct => {
+    const st = statsRef.current;
+    const w: [AutoAct, number][] = [];
+    const add = (a: AutoAct, n: number) => w.push([a, n]);
+    if (st.energy < 35) {
+      add('lie', 50);
+      add('sniff', 15);
+      add('look', 20);
+      add('wander', 10);
+    } else if (st.hunger < 30) {
+      add('come', 40);
+      add('sniff', 30);
+      add('look', 15);
+      add('wander', 15);
+    } else if (st.happiness > 80 && st.energy > 50) {
+      add('zoomies', 12);
+      add(species === 'dog' ? 'chase' : 'bow', 14);
+      add('bow', 12);
+      add('wander', 25);
+      add('sniff', 15);
+      add('look', 12);
+      add('come', 10);
+    } else {
+      add('wander', 35);
+      add('sniff', 20);
+      add('look', 20);
+      add('bow', 8);
+      add('lie', 10);
+      add('come', 7);
+      if (species === 'dog') add('chase', 5);
+    }
+    const roll = () => {
+      const total = w.reduce((sum, [, n]) => sum + n, 0);
+      let r = Math.random() * total;
+      for (const [a, n] of w) {
+        r -= n;
+        if (r <= 0) return a;
+      }
+      return w[0][0];
+    };
+    let act = roll();
+    if (act === sim.current.lastAuto) act = roll(); // 같은 행동 연속은 덜 나오게
+    return act;
+  };
+
+  /** 화면 안(또는 AR 반경 안)의 가까운 지점 하나 고르기 */
+  const pickSpot = (maxDist: number) => {
+    const c = current.current;
+    for (let i = 0; i < 10; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = (0.35 + Math.random() * 0.65) * maxDist;
+      const p = clampToArea(c.x + Math.sin(a) * r, c.z + Math.cos(a) * r, R);
+      if (unit < 1) return p;
+      tmp.ndc.set(p.x, 0, p.z).project(camera);
+      if (Math.abs(tmp.ndc.x) < 0.6 && tmp.ndc.y > -0.4 && tmp.ndc.y < 0.12) return p;
+    }
+    return { x: c.x * 0.5, z: c.z * 0.5 };
+  };
+
+  const startAuto = () => {
+    const s = sim.current;
+    const c = current.current;
+    const act = pickAutoAct();
+    s.lastAuto = act;
+    const base = { kind: 'auto' as const, act, t: 0, dur: 4, tx: c.x, tz: c.z, cx: c.x, cz: c.z, angle: 0, cue: 0, arrivedAt: -1 };
+    switch (act) {
+      case 'wander': {
+        const p = pickSpot(1.1 * c.scale);
+        s.behavior = { ...base, dur: 7, tx: p.x, tz: p.z };
+        break;
+      }
+      case 'sniff': {
+        const fwd = c.rotationY;
+        const p = clampToArea(c.x + Math.sin(fwd) * 0.25 * c.scale, c.z + Math.cos(fwd) * 0.25 * c.scale, R);
+        s.behavior = { ...base, dur: 2.8, tx: p.x, tz: p.z };
+        break;
+      }
+      case 'lie':
+        s.behavior = { ...base, dur: 6 + Math.random() * 5 };
+        break;
+      case 'look':
+        s.behavior = { ...base, dur: 3.2 };
+        break;
+      case 'chase':
+        s.behavior = { ...base, dur: 2.1 };
+        break;
+      case 'zoomies': {
+        const r = 0.42 * c.scale;
+        // 화면 가장자리에 있으면 가운데 쪽에서 원을 그리도록
+        const center = unit < 1 ? { x: c.x, z: c.z - r } : { x: c.x * 0.6, z: (c.z - r) * 0.6 };
+        s.behavior = { ...base, dur: 3.2, cx: center.x, cz: center.z, angle: 0 };
+        break;
+      }
+      case 'come': {
+        // 사용자(카메라) 쪽으로 걸어와서 올려다보기
+        const dx = camera.position.x - c.x;
+        const dz = camera.position.z - c.z;
+        const dist = Math.hypot(dx, dz) || 1;
+        const stop = unit < 1 ? 0.5 : 2.6;
+        const go = Math.max(0, dist - stop);
+        const p = clampToArea(c.x + (dx / dist) * go, c.z + (dz / dist) * go, R);
+        s.behavior = { ...base, dur: 7.5, tx: p.x, tz: unit < 1 ? p.z : Math.min(p.z, 0.9) };
+        break;
+      }
+      case 'bow':
+      default:
+        s.behavior = { ...base, dur: 1.9 };
+        break;
+    }
+  };
+
   useEffect(() => {
     if (!command || handledCommand.current === command.id) return;
     handledCommand.current = command.id;
     if (busyRef.current || sleepingRef.current) return;
+    if (sim.current.behavior.kind === 'auto') finishBehavior();
     if (command.type === 'feed') startFeed();
     else startPlay();
   }, [command]);
@@ -417,6 +572,165 @@ export function PetActor({
       if (s.zTimer <= 0) {
         s.zTimer = 1.15;
         particles.current?.emit('z', headWorld(tmp.v1, 0.16).add(tmp.v2.set(0.1, 0, 0)), 1);
+      }
+    }
+
+    /* ---------- 자율 행동: 혼자서도 진짜 강아지·고양이처럼 ---------- */
+    if (
+      s.behavior.kind === 'idle' &&
+      !sleepingRef.current &&
+      !hiddenRef.current &&
+      !liftedRef.current &&
+      t > s.autoNext &&
+      t > s.pettingUntil + 1.5 &&
+      t > s.lastTouch + 2.5
+    ) {
+      startAuto();
+    }
+
+    const ab = s.behavior;
+    if (ab.kind === 'auto') {
+      if (sleepingRef.current || liftedRef.current) {
+        finishBehavior();
+      } else {
+        ab.t += dt;
+        d.sleep = 0;
+        d.happy = petting || t < s.happyUntil ? 1 : 0;
+        d.chew = 0;
+        d.lookPitch = 0;
+        d.run = 0;
+        d.gait = 18;
+        d.lie = 0;
+        d.bow = 0;
+        d.excited = 0;
+        const camYaw = relativeYaw(camera.position.x, camera.position.z);
+
+        /** 일반 화면 모드에서 그 지점이 화면 안(버튼에 가리지 않는 곳)인지 */
+        const onScreen = (x: number, z: number) => {
+          if (unit < 1) return true; // 실제 공간 AR 에서는 화면 밖으로 걸어가도 자연스러움
+          tmp.ndc.set(x, 0, z).project(camera);
+          return Math.abs(tmp.ndc.x) < 0.62 && tmp.ndc.y > -0.45 && tmp.ndc.y < 0.16;
+        };
+
+        /** (x,z) 로 걸어가기 — 몸이 먼저 방향을 돌린 뒤 출발해 미끄러지지 않음 */
+        const walkTo = (x: number, z: number, speed: number, gait: number): boolean => {
+          const dx = x - c.x;
+          const dz = z - c.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist < 0.035 * c.scale) return true;
+          faceTowards(x, z);
+          d.run = 1;
+          d.gait = gait;
+          const facingErr = Math.abs(wrapAngle(Math.atan2(dx, dz) - c.rotationY));
+          if (facingErr < 0.9) {
+            const step = Math.min(speed * dt, dist);
+            const next = clampToArea(tg.x + (dx / dist) * step, tg.z + (dz / dist) * step, R);
+            if (!onScreen(next.x, next.z)) return true; // 화면 가장자리에 닿으면 거기서 멈춤
+            tg.x = next.x;
+            tg.z = next.z;
+          }
+          return false;
+        };
+
+        switch (ab.act) {
+          case 'wander': {
+            if (ab.arrivedAt < 0) {
+              if (walkTo(ab.tx, ab.tz, 0.5 * c.scale, 9.5)) ab.arrivedAt = ab.t;
+            } else {
+              d.lookYaw = camYaw * 0.5;
+              if (ab.t - ab.arrivedAt > 0.8) ab.t = ab.dur;
+            }
+            break;
+          }
+          case 'sniff': {
+            walkTo(ab.tx, ab.tz, 0.12 * c.scale, 6);
+            d.lookPitch = 0.5 + Math.sin(t * 14) * 0.05;
+            d.lookYaw = Math.sin(ab.t * 1.6) * 0.45;
+            if ((ab.cue === 0 && ab.t > 0.25) || (ab.cue === 1 && ab.t > 1.5)) {
+              ab.cue += 1;
+              sound.sniff();
+            }
+            break;
+          }
+          case 'lie': {
+            d.lie = 1;
+            d.lookYaw = camYaw * 0.35 + Math.sin(ab.t * 0.4) * 0.2;
+            break;
+          }
+          case 'look': {
+            d.lookYaw = ab.t < 1 ? -0.75 : ab.t < 2.1 ? 0.75 : camYaw * 0.8;
+            d.lookPitch = ab.t > 2.1 ? -0.12 : -0.04;
+            break;
+          }
+          case 'chase': {
+            // 자기 꼬리 잡기 빙글빙글
+            tg.rotationY += dt * 7;
+            d.run = 1;
+            d.gait = 18;
+            d.excited = 1;
+            d.lookYaw = -0.6;
+            if (ab.cue === 0 && ab.t > ab.dur - 0.3) {
+              ab.cue = 1;
+              sound.voice(species, 'happy');
+              s.happyUntil = t + 1;
+            }
+            break;
+          }
+          case 'zoomies': {
+            // 신나서 우다다! 작은 원을 그리며 달리기
+            const r = 0.42 * c.scale;
+            ab.angle += dt * 3.3;
+            const nx = ab.cx + Math.sin(ab.angle) * r;
+            const nz = ab.cz + Math.cos(ab.angle) * r;
+            const next = clampToArea(nx, nz, R);
+            faceTowards(ab.cx + Math.sin(ab.angle + 0.35) * r, ab.cz + Math.cos(ab.angle + 0.35) * r);
+            if (onScreen(next.x, next.z)) {
+              tg.x = next.x;
+              tg.z = next.z;
+            }
+            d.run = 1;
+            d.gait = 18;
+            d.excited = 1;
+            if (ab.cue === 0 && ab.t > 1.2) {
+              ab.cue = 1;
+              sound.voice(species, 'happy');
+            }
+            break;
+          }
+          case 'come': {
+            if (ab.arrivedAt < 0) {
+              if (walkTo(ab.tx, ab.tz, 0.6 * c.scale, 10)) {
+                ab.arrivedAt = ab.t;
+                faceTowards(camera.position.x, camera.position.z);
+              }
+            } else {
+              d.lookYaw = camYaw;
+              d.lookPitch = -0.22; // 올려다보기
+              d.excited = 1;
+              if (ab.cue === 0) {
+                ab.cue = 1;
+                sound.voice(species, statsRef.current.hunger < 30 ? 'sleepy' : 'call');
+              }
+              if (statsRef.current.happiness > 50) d.happy = ab.t - ab.arrivedAt > 0.6 ? 1 : d.happy;
+              if (ab.t - ab.arrivedAt > 1.9) ab.t = ab.dur;
+            }
+            break;
+          }
+          case 'bow':
+          default: {
+            // 플레이 바우(강아지) / 기지개(고양이)
+            d.bow = 1;
+            d.excited = 1;
+            d.lookYaw = camYaw * 0.8;
+            if (ab.cue === 0 && ab.t > 0.35) {
+              ab.cue = 1;
+              if (species === 'dog') sound.voice(species, 'happy');
+            }
+            break;
+          }
+        }
+
+        if (ab.t >= ab.dur) finishBehavior();
       }
     }
 
@@ -562,7 +876,7 @@ export function PetActor({
           if (dist > reach + 0.02) {
             const speed = Math.max(1.3 * unit, 1.75 * c.scale);
             const step = Math.min(speed * dt, dist - reach);
-            const next = clampToArea(tg.x + (dx / dist) * step, tg.z + (dz / dist) * step);
+            const next = clampToArea(tg.x + (dx / dist) * step, tg.z + (dz / dist) * step, R);
             tg.x = next.x;
             tg.z = next.z;
           }
@@ -661,7 +975,7 @@ export function PetActor({
 
       // 이동 영역 바깥으로 나가면 벽에 튕기듯 반사
       const len = Math.hypot(toy.pos.x, toy.pos.z);
-      if (len > TOY_BOUNDS) {
+      if (len > TOY_BOUNDS * unit) {
         const nx = toy.pos.x / len;
         const nz = toy.pos.z / len;
         const vn = toy.vel.x * nx + toy.vel.z * nz;

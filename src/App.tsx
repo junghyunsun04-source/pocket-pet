@@ -5,7 +5,8 @@ import { clearPetProfile, loadPetProfile, savePetProfile } from './lib/storage';
 import { requestOrientationPermission, startOrientationTracking } from './lib/orientation';
 import { josa } from './lib/josa';
 import { petRegistry } from './lib/petRegistry';
-import { detectRealAR, exportPetUsdz, openQuickLook, requestXRSession, type RealARSupport } from './lib/realAR';
+import { canQuickLook, detectRealAR, exportPetUsdz, openQuickLook, requestXRSession, type RealARSupport } from './lib/realAR';
+import { isXR8Compatible, loadXR8, startXR8, type XR8Runtime, type XR8Tracking } from './lib/xr8';
 import { useCameraStream } from './hooks/useCameraStream';
 import { usePetState } from './hooks/usePetState';
 import { sound, useSoundMuted } from './utils/sound';
@@ -51,12 +52,20 @@ export default function App() {
   const [realARPreparing, setRealARPreparing] = useState(false);
   const usdzCache = useRef<{ key: string; url: string } | null>(null);
   const resumeCameraAfterAR = useRef(false);
+  /* 8th Wall SLAM (아이폰 브라우저 공간 인식) */
+  const xr8CanvasRef = useRef<HTMLCanvasElement>(null);
+  const [xr8Runtime, setXr8Runtime] = useState<XR8Runtime | null>(null);
+  const [arTracking, setArTracking] = useState<XR8Tracking>('normal');
+  const xr8Engine = useRef<{ status: 'idle' | 'loading' | 'ready' | 'failed'; promise: Promise<unknown> | null }>({
+    status: 'idle',
+    promise: null,
+  });
 
   const camera = useCameraStream();
   const pet = usePetState(profile);
   const muted = useSoundMuted();
   const mode: SceneMode = camera.status === 'active' && camera.stream ? 'camera' : 'studio';
-  const inXR = xrSession !== null;
+  const inXR = xrSession !== null || xr8Runtime !== null;
 
   const profileRef = useRef(profile);
   profileRef.current = profile;
@@ -96,10 +105,31 @@ export default function App() {
     };
   }, []);
 
+  /* ---------- 모바일: 8th Wall 엔진(약 6MB)을 미리 받아 둠 → 버튼을 누르면 바로 시작 ---------- */
+  const preloadXR8 = useCallback(() => {
+    const eng = xr8Engine.current;
+    if (eng.status === 'loading' || eng.status === 'ready') return eng.promise;
+    eng.status = 'loading';
+    eng.promise = loadXR8()
+      .then((api) => {
+        eng.status = isXR8Compatible(api) ? 'ready' : 'failed';
+        return api;
+      })
+      .catch(() => {
+        eng.status = 'failed';
+        return null;
+      });
+    return eng.promise;
+  }, []);
+
+  useEffect(() => {
+    if (phase === 'main' && realAR === 'xr8') void preloadXR8();
+  }, [phase, realAR, preloadXR8]);
+
   /* ---------- 아이폰: AR Quick Look 용 USDZ 를 미리 만들어 둠 (버튼 누르면 즉시 열리도록) ---------- */
   const usdzKey = profile ? `${profile.id}:${profile.species}` : '';
   useEffect(() => {
-    if (realAR !== 'quicklook' || phase !== 'main' || !usdzKey) return undefined;
+    if ((realAR !== 'quicklook' && !(realAR === 'xr8' && canQuickLook())) || phase !== 'main' || !usdzKey) return undefined;
     if (usdzCache.current?.key === usdzKey) return undefined;
     const id = window.setTimeout(() => {
       const obj = petRegistry.object;
@@ -295,6 +325,36 @@ export default function App() {
   }, [showToast]);
 
   /* ---------- 실제 공간에 놓기 ---------- */
+  /** 아이폰 예비 수단: 애플 AR Quick Look (정지 모델) */
+  const openQuickLookFallback = useCallback(() => {
+    const open = (url: string) => {
+      // AR Quick Look 이 카메라를 쓰는 동안 웹 카메라는 잠시 끄고, 돌아오면 다시 켬
+      if (mode === 'camera') {
+        camera.stop();
+        resumeCameraAfterAR.current = true;
+      }
+      openQuickLook(url, `${profile?.name ?? 'pocket-pet'}.usdz`);
+    };
+    if (usdzCache.current && usdzCache.current.key === usdzKey) {
+      open(usdzCache.current.url);
+      return;
+    }
+    const obj = petRegistry.object;
+    if (!obj) {
+      showToast('펫을 불러오는 중이에요. 잠시 후 다시 눌러 주세요');
+      return;
+    }
+    setRealARPreparing(true);
+    void exportPetUsdz(obj)
+      .then((url) => {
+        if (usdzCache.current) URL.revokeObjectURL(usdzCache.current.url);
+        usdzCache.current = { key: usdzKey, url };
+        open(url);
+      })
+      .catch(() => showToast('AR 모델을 만들지 못했어요. 다시 시도해 주세요'))
+      .finally(() => setRealARPreparing(false));
+  }, [mode, camera, showToast, profile, usdzKey]);
+
   const handleRealAR = useCallback(() => {
     sound.unlock();
     sound.tap();
@@ -325,35 +385,74 @@ export default function App() {
       return;
     }
 
-    if (realAR === 'quicklook') {
-      const open = (url: string) => {
-        // AR Quick Look 이 카메라를 쓰는 동안 웹 카메라는 잠시 끄고, 돌아오면 다시 켬
-        if (mode === 'camera') {
-          camera.stop();
-          resumeCameraAfterAR.current = true;
+    if (realAR === 'xr8') {
+      // 아이폰: 동작·방향 권한을 이 클릭(사용자 제스처) 안에서 한 번 더 확인 (이미 허용했다면 팝업 없음)
+      void requestOrientationPermission().then((result) => {
+        if (result === 'granted') startOrientationTracking();
+      });
+      const begin = (api: unknown) => {
+        const canvas = xr8CanvasRef.current;
+        if (!api || !canvas || xr8Engine.current.status !== 'ready') {
+          showToast(
+            canQuickLook()
+              ? '이 기기에서는 실시간 AR 엔진을 쓸 수 없어요. 애플 AR로 열어 볼게요'
+              : '이 기기에서는 실제 공간 AR을 시작할 수 없어요',
+          );
+          if (canQuickLook()) openQuickLookFallback();
+          return;
         }
-        openQuickLook(url, `${profile?.name ?? 'pocket-pet'}.usdz`);
+        const wasCameraOn = mode === 'camera';
+        if (wasCameraOn) camera.stop(); // 엔진이 카메라를 직접 열어야 하므로 반납
+        resumeCameraAfterAR.current = wasCameraOn;
+        setXrPlaced(false);
+        setXrSurfaceFound(false);
+        setArTracking('initializing');
+        setShowHint(false);
+        let failed = false;
+        const runtime = startXR8(api, canvas, {
+          onTracking: setArTracking,
+          onCameraStatus: (status) => {
+            if (status === 'failed' && !failed) {
+              failed = true;
+              runtime.stop();
+              setXr8Runtime(null);
+              showToast('카메라를 열 수 없어 AR을 시작하지 못했어요');
+            }
+          },
+          onError: (error) => {
+            console.warn('[pocket-pet] 8th Wall 엔진 오류', error);
+            if (failed) return;
+            failed = true;
+            runtime.stop();
+            setXr8Runtime(null);
+            const permission = (error as { type?: string; permission?: string } | null)?.type === 'permission';
+            showToast(
+              permission
+                ? '카메라와 동작(모션) 권한이 필요해요. 설정 → Safari → 동작 및 방향 접근을 켜 주세요'
+                : 'AR을 시작하지 못했어요. 잠시 후 다시 시도해 주세요',
+            );
+            if (wasCameraOn) void camera.start();
+          },
+        });
+        setXr8Runtime(runtime);
       };
-      if (usdzCache.current && usdzCache.current.key === usdzKey) {
-        open(usdzCache.current.url);
-        return;
-      }
-      const obj = petRegistry.object;
-      if (!obj) {
-        showToast('펫을 불러오는 중이에요. 잠시 후 다시 눌러 주세요');
+
+      const eng = xr8Engine.current;
+      if (eng.status === 'ready' && window.XR8) {
+        begin(window.XR8);
         return;
       }
       setRealARPreparing(true);
-      void exportPetUsdz(obj)
-        .then((url) => {
-          if (usdzCache.current) URL.revokeObjectURL(usdzCache.current.url);
-          usdzCache.current = { key: usdzKey, url };
-          open(url);
-        })
-        .catch(() => showToast('AR 모델을 만들지 못했어요. 다시 시도해 주세요'))
+      void Promise.resolve(preloadXR8())
+        .then((api) => begin(api))
         .finally(() => setRealARPreparing(false));
+      return;
     }
-  }, [realAR, mode, camera, showToast, profile, usdzKey]);
+
+    if (realAR === 'quicklook') {
+      openQuickLookFallback();
+    }
+  }, [realAR, mode, camera, showToast, preloadXR8, openQuickLookFallback]);
 
   const handleXRReplace = useCallback(() => {
     sound.tap();
@@ -362,8 +461,29 @@ export default function App() {
 
   const handleXRExit = useCallback(() => {
     sound.tap();
+    if (xr8Runtime) {
+      xr8Runtime.stop();
+      setXr8Runtime(null);
+      setXrPlaced(false);
+      setXrSurfaceFound(false);
+      setArTracking('normal');
+      setResetSignal((v) => v + 1);
+      if (resumeCameraAfterAR.current) {
+        resumeCameraAfterAR.current = false;
+        void camera.start();
+      }
+      return;
+    }
     void xrSession?.end().catch(() => undefined);
-  }, [xrSession]);
+  }, [xrSession, xr8Runtime, camera]);
+
+  // 화면이 사라질 때 엔진 정리
+  useEffect(
+    () => () => {
+      xr8Runtime?.stop();
+    },
+    [xr8Runtime],
+  );
 
   const handleXRPlacedChange = useCallback(
     (placed: boolean) => {
@@ -414,6 +534,13 @@ export default function App() {
       {/* 1) 카메라 영상 레이어 */}
       <CameraBackground stream={camera.stream} visible={mode === 'camera' && !inXR} mirrored={camera.isFrontFacing} />
 
+      {/* 1-b) 8th Wall 엔진이 카메라 영상을 그리는 캔버스 (실제 공간 AR 중에만 표시) */}
+      <canvas
+        ref={xr8CanvasRef}
+        aria-hidden
+        className={`pointer-events-none absolute inset-0 h-full w-full ${xr8Runtime ? 'block' : 'hidden'}`}
+      />
+
       {/* 2) 3D AR 씬 */}
       {phase === 'main' && profile && (
         <ARScene
@@ -424,6 +551,8 @@ export default function App() {
           command={command}
           isSleeping={pet.isSleeping}
           xrSession={xrSession}
+          xr8Runtime={xr8Runtime}
+          stats={pet.stats}
           xrReplaceSignal={xrReplaceSignal}
           onXRPlacedChange={handleXRPlacedChange}
           onXRSurfaceFound={setXrSurfaceFound}
@@ -461,6 +590,8 @@ export default function App() {
           realAR={realAR}
           realARPreparing={realARPreparing}
           xrActive={inXR}
+          arTracking={xr8Runtime ? arTracking : 'normal'}
+          usingXR8={xr8Runtime !== null}
           xrPlaced={xrPlaced}
           xrSurfaceFound={xrSurfaceFound}
           onRealAR={handleRealAR}

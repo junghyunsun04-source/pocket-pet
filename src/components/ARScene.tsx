@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { Canvas, advance, useFrame, useThree } from '@react-three/fiber';
 import { ContactShadows } from '@react-three/drei';
 import * as THREE from 'three';
-import type { PetActionType, PetCommand, PetProfile, SceneMode } from '../types/pet';
+import type { PetActionType, PetCommand, PetProfile, PetStats, SceneMode } from '../types/pet';
 import { orientationState } from '../lib/orientation';
 import { REAL_WORLD_UNIT } from '../lib/realAR';
+import type { XR8HitResult, XR8Reality, XR8Runtime } from '../lib/xr8';
 import { PetActor } from './PetActor';
 import { PetEnvironment } from './PetEnvironment';
 import { StudioBackground } from './StudioBackground';
@@ -26,8 +27,12 @@ export interface ARSceneProps {
   /** HUD 의 간식/놀기 버튼 명령 */
   command: PetCommand | null;
   isSleeping: boolean;
-  /** 실제 공간 AR(WebXR) 세션. 있으면 바닥·책상 인식 모드로 전환 */
+  /** 실제 공간 AR(WebXR) 세션. 있으면 바닥·책상 인식 모드로 전환 (안드로이드 ARCore) */
   xrSession?: XRSession | null;
+  /** 실제 공간 AR(8th Wall SLAM) 런타임. 있으면 바닥·책상 인식 모드로 전환 (아이폰 등) */
+  xr8Runtime?: XR8Runtime | null;
+  /** 현재 스탯 (자율 행동 성향) */
+  stats?: PetStats;
   /** 값이 바뀔 때마다 실제 공간 AR 에서 펫을 다시 놓을 곳을 찾음 */
   xrReplaceSignal?: number;
   /** 실제 공간 AR 에서 펫을 바닥/책상에 놓았는지 */
@@ -277,6 +282,164 @@ function XRPlacementManager({
 }
 
 /* =====================================================================
+ * 실제 공간 AR (8th Wall SLAM) 브리지 — 아이폰 사파리에서도 동작
+ *  - 엔진이 카메라 영상을 자기 캔버스에 그린 "직후" 같은 프레임 안에서
+ *    엔진이 추정한 카메라 위치·회전·렌즈 투영행렬로 3D 를 그림 → 펫이 영상에 딱 붙어 있음
+ *  - 화면 중앙 아래쪽을 hitTest 해서 실제 바닥·책상 위 지점에 조준점 표시
+ *  - 탭하면 그 지점을 씬의 원점으로 삼음 (WebXR 버전과 같은 방식)
+ * ===================================================================== */
+const HIT_PRIORITY: XR8HitResult['type'][] = ['DETECTED_SURFACE', 'FEATURE_POINT', 'ESTIMATED_SURFACE'];
+
+function XR8Bridge({
+  runtime,
+  replaceSignal,
+  onPlacedChange,
+  onSurfaceFound,
+}: {
+  runtime: XR8Runtime;
+  replaceSignal: number;
+  onPlacedChange: (placed: boolean) => void;
+  onSurfaceFound?: (found: boolean) => void;
+}) {
+  const gl = useThree((s) => s.gl);
+  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera & { manual?: boolean };
+  const setFrameloop = useThree((s) => s.setFrameloop);
+  const reticleRef = useRef<THREE.Group>(null);
+  const state = useRef({
+    placed: false,
+    wantPlace: false,
+    found: false,
+    hasReticle: false,
+    reticle: new THREE.Vector3(),
+    placeInv: new THREE.Matrix4(),
+    camWorld: new THREE.Matrix4(),
+    m: new THREE.Matrix4(),
+    p: new THREE.Vector3(),
+    q: new THREE.Quaternion(),
+    one: new THREE.Vector3(1, 1, 1),
+    hit: new THREE.Vector3(),
+  });
+  const callbacks = useRef({ onPlacedChange, onSurfaceFound });
+  callbacks.current = { onPlacedChange, onSurfaceFound };
+
+  useEffect(() => {
+    const st = state.current;
+    st.placed = false;
+    st.placeInv.identity();
+
+    // R3F 자체 루프를 멈추고, 엔진 프레임에 맞춰 직접 렌더링
+    setFrameloop('never');
+    camera.manual = true;
+
+    const pickHit = (camY: number): THREE.Vector3 | null => {
+      const hits = runtime.hitTest(0.5, 0.56);
+      for (const type of HIT_PRIORITY) {
+        const h = hits.find(
+          (r) => r.type === type && (type !== 'FEATURE_POINT' || r.position.y < camY - 0.15),
+        );
+        if (h) return st.hit.set(h.position.x, h.position.y, h.position.z);
+      }
+      return null;
+    };
+
+    const applyFrame = (reality: XR8Reality | null) => {
+      if (!reality) return;
+      const { position: p, rotation: r, intrinsics } = reality;
+      st.camWorld.compose(st.p.set(p.x, p.y, p.z), st.q.set(r.x, r.y, r.z, r.w), st.one);
+
+      const reticle = reticleRef.current;
+      if (!st.placed) {
+        const tracking = reality.trackingStatus !== 'LIMITED' && reality.trackingReason !== 'INITIALIZING';
+        const hit = tracking ? pickHit(p.y) : null;
+        const found = Boolean(hit);
+        if (found !== st.found) {
+          st.found = found;
+          callbacks.current.onSurfaceFound?.(found);
+        }
+        if (hit) {
+          if (!st.hasReticle) st.reticle.copy(hit);
+          else st.reticle.lerp(hit, 0.35); // 조준점 떨림 완화
+          st.hasReticle = true;
+        }
+        if (reticle) {
+          reticle.visible = found;
+          reticle.position.copy(st.reticle);
+        }
+
+        if (st.wantPlace) {
+          st.wantPlace = false;
+          if (found) {
+            // 탭한 실제 면 위 지점을 원점으로, +Z 가 사용자 쪽을 보게
+            const yaw = Math.atan2(p.x - st.reticle.x, p.z - st.reticle.z);
+            st.m.compose(st.reticle, new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw), st.one);
+            st.placeInv.copy(st.m).invert();
+            st.placed = true;
+            if (reticle) reticle.visible = false;
+            callbacks.current.onPlacedChange(true);
+            try {
+              navigator.vibrate?.(15);
+            } catch {
+              /* 진동 미지원 */
+            }
+          }
+        }
+      } else if (reticle) {
+        reticle.visible = false;
+      }
+
+      // 씬 좌표 = (배치 지점 기준) 역변환 × 실제 카메라 포즈
+      st.m.multiplyMatrices(st.placeInv, st.camWorld);
+      st.m.decompose(camera.position, camera.quaternion, camera.scale);
+      camera.updateMatrixWorld(true);
+      camera.projectionMatrix.fromArray(intrinsics);
+      camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+    };
+
+    runtime.onRender = (reality) => {
+      applyFrame(reality);
+      advance(performance.now());
+    };
+
+    const onTap = () => {
+      if (!state.current.placed) state.current.wantPlace = true;
+    };
+    gl.domElement.addEventListener('pointerup', onTap);
+
+    return () => {
+      runtime.onRender = null;
+      gl.domElement.removeEventListener('pointerup', onTap);
+      camera.manual = false;
+      setFrameloop('always');
+    };
+  }, [runtime, camera, gl, setFrameloop]);
+
+  // "다시 놓기"
+  const firstSignal = useRef(true);
+  useEffect(() => {
+    if (firstSignal.current) {
+      firstSignal.current = false;
+      return;
+    }
+    const st = state.current;
+    st.placed = false;
+    st.wantPlace = false;
+    st.placeInv.identity();
+    callbacks.current.onPlacedChange(false);
+  }, [replaceSignal]);
+
+  return (
+    <group ref={reticleRef} visible={false}>
+      <mesh geometry={RETICLE_RING} renderOrder={20}>
+        <meshBasicMaterial color="#FFFFFF" transparent opacity={0.92} depthTest={false} toneMapped={false} />
+      </mesh>
+      <mesh geometry={RETICLE_DOT} renderOrder={20}>
+        <meshBasicMaterial color="#FF8E7A" transparent opacity={0.95} depthTest={false} toneMapped={false} />
+      </mesh>
+    </group>
+  );
+}
+
+/* =====================================================================
  * AR 씬 (Canvas)
  * ===================================================================== */
 export function ARScene({
@@ -286,6 +449,8 @@ export function ARScene({
   command,
   isSleeping,
   xrSession = null,
+  xr8Runtime = null,
+  stats,
   xrReplaceSignal = 0,
   onXRPlacedChange,
   onXRSurfaceFound,
@@ -295,7 +460,8 @@ export function ARScene({
   onActionComplete,
   onBusyChange,
 }: ARSceneProps) {
-  const inXR = Boolean(xrSession);
+  /** 실제 공간 AR 중인지 (WebXR 또는 8th Wall) */
+  const inXR = Boolean(xrSession || xr8Runtime);
   const [xrPlaced, setXrPlaced] = useState(false);
 
   useEffect(() => {
@@ -315,7 +481,8 @@ export function ARScene({
         className="touch-none"
         // 실제 공간 AR 중에는 3D 가 카메라 화면 위에 직접 합성되므로,
         // 캔버스 자체는 투명하게 두고 터치 입력만 받음
-        style={{ touchAction: 'none', opacity: inXR ? 0 : 1 }}
+        // (WebXR 만 해당. 8th Wall 은 엔진 캔버스 위에 이 캔버스를 투명하게 겹쳐 그림)
+        style={{ touchAction: 'none', opacity: xrSession ? 0 : 1 }}
         gl={{
           alpha: true,
           antialias: true,
@@ -349,6 +516,7 @@ export function ARScene({
           isSleeping={isSleeping}
           unit={unit}
           hidden={inXR && !xrPlaced}
+          stats={stats}
           onInteract={onInteract}
           onPetStroke={onPetStroke}
           onWakeByTouch={onWakeByTouch}
@@ -377,6 +545,13 @@ export function ARScene({
         {xrSession ? (
           <XRPlacementManager
             session={xrSession}
+            replaceSignal={xrReplaceSignal}
+            onPlacedChange={handlePlaced}
+            onSurfaceFound={onXRSurfaceFound}
+          />
+        ) : xr8Runtime ? (
+          <XR8Bridge
+            runtime={xr8Runtime}
             replaceSignal={xrReplaceSignal}
             onPlacedChange={handlePlaced}
             onSurfaceFound={onXRSurfaceFound}

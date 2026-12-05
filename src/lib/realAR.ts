@@ -1,17 +1,19 @@
 import * as THREE from 'three';
 import { USDZExporter } from 'three/examples/jsm/exporters/USDZExporter.js';
+import { isLikelyMobile } from './xr8';
 
 /* =====================================================================
  * "진짜 공간 인식" AR
  *
- *  - 안드로이드 Chrome (ARCore 지원 기기) : WebXR immersive-ar + hit-test
- *      → 앱 안에서 실제 바닥·책상 면을 인식하고, 펫이 그 위에 고정됨 (6DoF)
- *  - 아이폰 / 아이패드 Safari              : WebXR AR 미지원 → AR Quick Look
- *      → 펫을 USDZ 로 즉석 변환해 애플 기본 AR(ARKit)로 실제 공간에 배치
- *  - 그 외 (PC 등)                         : 지원 안 함
+ *  - 안드로이드 Chrome (ARCore 지원 기기) : WebXR immersive-ar + hit-test (기기 내장 ARCore)
+ *  - 아이폰 / 그 외 모바일 브라우저        : 8th Wall 엔진 SLAM (브라우저 안에서 직접 공간 인식)
+ *      → 두 방식 모두 앱 안에서 실제 바닥·책상을 인식하고, 펫이 그 위에 고정된 채
+ *        간식·놀기·쓰다듬기·자율 행동을 그대로 함
+ *  - 위가 실패할 때 아이폰 예비 수단       : AR Quick Look (USDZ, 정지 모델)
+ *  - PC                                   : 지원 안 함
  * ===================================================================== */
 
-export type RealARSupport = 'webxr' | 'quicklook' | 'none';
+export type RealARSupport = 'webxr' | 'xr8' | 'quicklook' | 'none';
 
 /** 실제 세계 기준 펫 크기: 1 단위 모델 → 0.32 m (시바·치즈냥 아기 크기) */
 export const REAL_WORLD_UNIT = 0.32;
@@ -29,6 +31,7 @@ export async function detectRealAR(): Promise<RealARSupport> {
   } catch {
     /* 보안 컨텍스트가 아니거나 권한 정책으로 막힘 */
   }
+  if (isLikelyMobile()) return 'xr8';
   if (canQuickLook()) return 'quicklook';
   return 'none';
 }

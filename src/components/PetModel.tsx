@@ -185,6 +185,9 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
     yaw: 0,
     pitch: 0,
     excited: 0,
+    lie: 0,
+    bow: 0,
+    gaitPhase: 0,
     blinkNext: 1.2 + Math.random() * 2,
     blinkStart: -1,
     blinkDouble: false,
@@ -211,20 +214,31 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
     s.yaw = damp(s.yaw, THREE.MathUtils.clamp(d.lookYaw, -0.9, 0.9), 7, dt);
     s.pitch = damp(s.pitch, THREE.MathUtils.clamp(d.lookPitch, -0.5, 0.8), 14, dt);
     s.excited = damp(s.excited, d.excited, 5, dt);
+    s.lie = damp(s.lie, d.lie, 3.2, dt);
+    s.bow = damp(s.bow, d.bow, 7, dt);
+
+    // 걷기/뛰기 다리 주기: 속도(rad/s)를 누적해 부드럽게 전환
+    const gaitSpeed = d.gait || 18;
+    s.gaitPhase += dt * gaitSpeed;
+    const gaitAmp = THREE.MathUtils.clamp(gaitSpeed / 18, 0.5, 1);
 
     const sleep = s.sleep;
     const awake = 1 - sleep;
+    /** 엎드린 정도 (잠 또는 눈 뜨고 쉬기) */
+    const rest = Math.max(sleep, s.lie);
 
     /* ---------- 숨쉬기 (잘 때는 느리고 깊게) ---------- */
     const breath = Math.sin(t * o.breathSpeed * (1 - 0.45 * sleep));
     const breathAmp = 1 + sleep * 0.7;
-    const runBob = Math.abs(Math.sin(t * 18)) * 0.035 * s.run;
+    const runBob = Math.abs(Math.sin(s.gaitPhase)) * 0.035 * s.run * gaitAmp;
     const happyBob = Math.abs(Math.sin(t * 9)) * 0.03 * s.happy * awake;
 
     const body = refs.body.current;
     if (body) {
       body.scale.set(1 + breath * 0.022 * breathAmp, 1 + breath * 0.032 * breathAmp, 1 + breath * 0.012);
-      body.position.y = o.bodyBaseY - o.sleepDrop * sleep + runBob + happyBob;
+      body.position.y = o.bodyBaseY - o.sleepDrop * rest - 0.05 * s.bow + runBob + happyBob;
+      // 플레이 바우: 앞쪽을 낮추고 엉덩이를 들어 올림
+      body.rotation.x = 0.3 * s.bow;
     }
 
     /* ---------- 고개 ---------- */
@@ -235,21 +249,24 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
         baseY +
         breath * 0.007 * breathAmp +
         s.lift * 0.02 -
-        sleep * (o.sleepDrop + 0.14) -
+        rest * (o.sleepDrop + 0.14) -
+        s.bow * 0.17 -
         s.chew * 0.06 +
         runBob +
         happyBob * 1.2;
-      head.position.z = baseZ + sleep * 0.05 + s.chew * 0.04 + Math.max(0, s.pitch) * 0.05;
+      head.position.z = baseZ + rest * 0.05 + s.bow * 0.05 + s.chew * 0.04 + Math.max(0, s.pitch) * 0.05;
 
       const idleSway = (1 - s.chew) * awake;
       head.rotation.z =
-        Math.sin(t * 0.7) * 0.07 * idleSway + Math.sin(t * 4.5) * 0.13 * s.happy * awake + sleep * 0.24;
+        Math.sin(t * 0.7) * 0.07 * idleSway + Math.sin(t * 4.5) * 0.13 * s.happy * awake + sleep * 0.24 + s.lie * 0.08;
       head.rotation.x =
         Math.sin(t * 0.9 + 1.3) * 0.035 * idleSway -
         s.lift * 0.12 +
         s.pitch +
         s.chew * (0.42 + Math.sin(t * 15) * 0.09) +
-        sleep * 0.22 -
+        sleep * 0.22 +
+        s.lie * 0.08 -
+        s.bow * 0.3 -
         s.run * 0.08;
       head.rotation.y = s.yaw * awake + Math.sin(t * 0.45) * 0.12 * idleSway + sleep * 0.2;
     }
@@ -319,6 +336,7 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
         flick * 0.45 +
         s.lift * 0.25 -
         sleep * 0.35 -
+        s.lie * 0.12 -
         s.run * 0.3;
       ear.rotation.y = spec.rotation[1];
       ear.rotation.z =
@@ -328,7 +346,7 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
     /* ---------- 꼬리 ---------- */
     const tailSpec = o.tail;
     const segs = refs.tail.current;
-    const baseX = THREE.MathUtils.lerp(tailSpec.baseRot[0], tailSpec.sleepBaseX, sleep);
+    const baseX = THREE.MathUtils.lerp(tailSpec.baseRot[0], tailSpec.sleepBaseX, rest * (1 - s.excited * 0.6));
     if (o.tailMode === 'wag') {
       // 강아지: 빠르고 신나는 좌우 흔들기 (신날수록, 들어 올리면 더 빠르게)
       const speed = 10 + s.lift * 6 + s.excited * 6;
@@ -365,13 +383,15 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
       const hip = o.legHips[i];
       if (!hip) return;
       const isFront = hip[2] > 0;
-      const fold = (isFront ? -1.32 : 1.32) * sleep;
+      const fold = (isFront ? -1.32 : 1.32) * rest;
+      // 플레이 바우: 앞다리를 앞으로 쭉
+      const bowFold = isFront ? -1.15 * s.bow : 0;
       // 대각선 다리끼리 같은 위상 (앞왼-뒤오, 앞오-뒤왼)
       const runPhase = i === 0 || i === 3 ? 0 : Math.PI;
-      const run = Math.sin(t * 18 + runPhase) * 0.75 * s.run;
+      const run = Math.sin(s.gaitPhase + runPhase) * 0.75 * gaitAmp * s.run;
       const paddle = Math.sin(t * 16 + (i % 2 === 0 ? 0 : Math.PI) + i * 0.4) * 0.45 * s.lift;
-      leg.rotation.x = fold + run + paddle;
-      leg.position.y = hip[1] - o.sleepDrop * sleep + runBob;
+      leg.rotation.x = fold + bowFold + run + paddle;
+      leg.position.y = hip[1] - o.sleepDrop * rest - (isFront ? 0.1 * s.bow : 0) + runBob;
     });
   });
 }

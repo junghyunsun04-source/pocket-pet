@@ -1,17 +1,21 @@
 {
   "name": "pocket-pet",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "포켓 펫(Pocket Pet) - 설치 없이 모바일 브라우저에서 바로 실행되는 3D AR 강아지·고양이 다마고치",
   "scripts": {
+    "postinstall": "node scripts/copy-xr8.mjs",
+    "predev": "node scripts/copy-xr8.mjs",
     "dev": "vite",
-    "dev:host": "vite --host",
+    "dev:host": "node scripts/copy-xr8.mjs && vite --host",
+    "prebuild": "node scripts/copy-xr8.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host",
     "typecheck": "tsc -b --noEmit"
   },
   "dependencies": {
+    "@8thwall/engine-binary": "^1.0.0",
     "@react-three/drei": "9.122.0",
     "@react-three/fiber": "8.18.0",
     "lucide-react": "0.468.0",

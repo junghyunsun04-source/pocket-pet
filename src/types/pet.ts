@@ -78,12 +78,18 @@ export interface PetAnimDriver {
   lookPitch: number;
   /** 0 ~ 1 : 꼬리 신남 정도 */
   excited: number;
+  /** 다리 움직임 속도 (rad/s). 걷기 ≈ 9~10, 뛰기 ≈ 18 */
+  gait: number;
+  /** 0 | 1 : 눈 뜬 채 바닥에 엎드려 쉬기 */
+  lie: number;
+  /** 0 | 1 : 앞다리 쭉 + 엉덩이 들기 (강아지 플레이 바우 / 고양이 기지개) */
+  bow: number;
 }
 
 export type PetAnimDriverRef = MutableRefObject<PetAnimDriver>;
 
 export function createAnimDriver(): PetAnimDriver {
-  return { sleep: 0, happy: 0, run: 0, chew: 0, lookYaw: 0, lookPitch: 0, excited: 0 };
+  return { sleep: 0, happy: 0, run: 0, chew: 0, lookYaw: 0, lookPitch: 0, excited: 0, gait: 18, lie: 0, bow: 0 };
 }
 
 /** 펫 3D 모델 컴포넌트 props */

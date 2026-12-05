@@ -502,6 +502,25 @@ class SoundEngine {
     });
   }
 
+  /** 킁킁 — 바닥 냄새 맡기 (짧은 콧바람 3번) */
+  sniff(): void {
+    const ctx = this.ready();
+    if (!ctx || !this.throttle('sniff', 700)) return;
+    const s0 = ctx.currentTime + 0.01;
+    for (let i = 0; i < 3; i++) {
+      this.noiseBurst(ctx, {
+        start: s0 + i * 0.12,
+        duration: 0.06,
+        peak: 0.09,
+        attack: 0.01,
+        filterType: 'bandpass',
+        freq: 2600,
+        freqEnd: 1800,
+        q: 2.2,
+      });
+    }
+  }
+
   /** UI 버튼 톡 */
   tap(): void {
     const ctx = this.ready();
