@@ -1,142 +1,161 @@
-import { Grid, RoundedBox } from '@react-three/drei';
+import { useMemo } from 'react';
+import * as THREE from 'three';
+import { RoundedBox } from '@react-three/drei';
+import { plasterTexture, pawArtTexture, rugTextures, skyTexture, woodFloorTextures } from '../lib/props/textures';
+import { DogBed, FoodBowl, PottedPlant, TennisBall, WaterBowl } from './props/HQProps';
 
-/** 스튜디오 모드 공통 색상 */
-export const STUDIO_BG = '#FCEFF3';
+/** 스튜디오 모드 공통 색상 (따뜻한 크림색 방) */
+export const STUDIO_BG = '#F4E9DF';
 
 /**
- * 카메라를 쓸 수 없을 때(권한 거부 / PC / 카메라 OFF) 보여 주는
- * 파스텔 톤 3D 실내 스튜디오.
+ * 카메라를 쓸 수 없을 때(권한 거부 / PC / 카메라 OFF) 보여 주는 3D 방.
+ *  - 오크 마루 · 회벽 + 징두리 판넬 · 햇살 드는 창 + 얇은 커튼 · 양털 러그
+ *  - 도넛 방석 · 화분 · 도자기 밥그릇 · 물그릇 · 테니스공 · 발바닥 액자
+ *  - 키 라이트 그림자를 바닥과 소품이 받음
  *
  * ⚠️ ContactShadows 가 바닥면 아래에서 위로 깊이를 찍기 때문에,
- *    바닥·러그·그리드는 모두 y < 0 에 살짝 내려 둡니다.
- *    (y ≥ 0 에 두면 바닥 전체가 그림자로 새카맣게 찍힘)
+ *    바닥·러그는 모두 y < 0 에 살짝 내려 둡니다.
  */
 export function StudioBackground() {
+  const mats = useMemo(() => {
+    const wood = woodFloorTextures();
+    const rug = rugTextures();
+    return {
+      floor: new THREE.MeshStandardMaterial({ map: wood.map, bumpMap: wood.bump, bumpScale: 1.5, roughness: 0.55, metalness: 0 }),
+      rug: new THREE.MeshPhysicalMaterial({
+        map: rug.map,
+        bumpMap: rug.bump,
+        bumpScale: 3,
+        roughness: 1,
+        sheen: 1,
+        sheenRoughness: 0.7,
+        sheenColor: new THREE.Color('#FFFFFF'),
+      }),
+      wall: new THREE.MeshStandardMaterial({ map: plasterTexture('#F7ECE4'), roughness: 0.95 }),
+      panel: new THREE.MeshStandardMaterial({ color: '#FFF8F2', roughness: 0.6 }),
+      trim: new THREE.MeshStandardMaterial({ color: '#FFFDFB', roughness: 0.45 }),
+      sky: new THREE.MeshBasicMaterial({ map: skyTexture(), toneMapped: false }),
+      curtain: new THREE.MeshPhysicalMaterial({
+        color: '#FFF7EE',
+        roughness: 0.9,
+        transparent: true,
+        opacity: 0.82,
+        side: THREE.DoubleSide,
+        sheen: 0.6,
+        sheenColor: new THREE.Color('#FFFFFF'),
+      }),
+      frameWood: new THREE.MeshStandardMaterial({ color: '#C9A27C', roughness: 0.5 }),
+      art1: new THREE.MeshStandardMaterial({ map: pawArtTexture('#CFE8DC', '#7FB89E', 'mint'), roughness: 0.8 }),
+      art2: new THREE.MeshStandardMaterial({ map: pawArtTexture('#FBE3D6', '#E9A88B', 'peach'), roughness: 0.8 }),
+    };
+  }, []);
+
+  // 커튼: 세로 주름 물결
+  const curtainGeo = useMemo(() => {
+    const g = new THREE.PlaneGeometry(0.9, 2.9, 40, 1);
+    const pos = g.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      pos.setZ(i, Math.sin(x * 22) * 0.04 + Math.sin(x * 9) * 0.02);
+    }
+    g.computeVertexNormals();
+    return g;
+  }, []);
+
   return (
     <group>
       <color attach="background" args={[STUDIO_BG]} />
-      <fog attach="fog" args={[STUDIO_BG, 9, 20]} />
+      <fog attach="fog" args={[STUDIO_BG, 10, 22]} />
 
-      {/* ---------- 바닥 ---------- */}
-      <mesh rotation-x={-Math.PI / 2} position={[0, -0.012, 0]}>
+      {/* ---------- 오크 마루 ---------- */}
+      <mesh rotation-x={-Math.PI / 2} position={[0, -0.012, 0]} material={mats.floor} receiveShadow>
         <circleGeometry args={[14, 72]} />
-        <meshStandardMaterial color="#FBE6EC" roughness={0.92} metalness={0} />
       </mesh>
 
-      {/* 바닥 그리드 */}
-      <Grid
-        position={[0, -0.008, 0]}
-        args={[24, 24]}
-        cellSize={0.25}
-        cellThickness={0.7}
-        cellColor="#EDB6C8"
-        sectionSize={1}
-        sectionThickness={1.15}
-        sectionColor="#DE8FAE"
-        fadeDistance={16}
-        fadeStrength={1.3}
-        followCamera={false}
-        infiniteGrid
-      />
-
-      {/* 펫 아래 둥근 러그 */}
-      <mesh rotation-x={-Math.PI / 2} position={[0, -0.006, 0]}>
-        <circleGeometry args={[1.05, 64]} />
-        <meshStandardMaterial color="#FFF8F3" roughness={1} metalness={0} />
-      </mesh>
-      <mesh rotation-x={-Math.PI / 2} position={[0, -0.005, 0]}>
-        <ringGeometry args={[0.92, 1.0, 64]} />
-        <meshStandardMaterial color="#F7C6D6" roughness={1} metalness={0} />
+      {/* 양털 러그 */}
+      <mesh rotation-x={-Math.PI / 2} position={[0, -0.006, 0]} material={mats.rug} receiveShadow>
+        <circleGeometry args={[1.15, 72]} />
       </mesh>
 
-      {/* ---------- 뒷벽 + 아치형 창문 ---------- */}
-      <mesh position={[0, 3, -5.2]}>
+      {/* ---------- 뒷벽 ---------- */}
+      <mesh position={[0, 3, -5.2]} material={mats.wall} receiveShadow>
         <planeGeometry args={[30, 6]} />
-        <meshStandardMaterial color="#FDE9EF" roughness={0.95} metalness={0} />
       </mesh>
-      {/* 걸레받이 */}
-      <mesh position={[0, 0.1, -5.15]}>
-        <boxGeometry args={[30, 0.2, 0.06]} />
-        <meshStandardMaterial color="#F6D3DE" roughness={0.9} />
+      {/* 징두리 판넬 + 몰딩 */}
+      <mesh position={[0, 0.5, -5.17]} material={mats.panel} receiveShadow>
+        <boxGeometry args={[30, 1.0, 0.04]} />
       </mesh>
-      {/* 아치 창문 */}
-      <group position={[0, 0, -5.16]}>
-        <mesh position={[0, 1.55, 0]}>
-          <planeGeometry args={[1.8, 1.7]} />
-          <meshStandardMaterial color="#E6F2FF" roughness={0.6} emissive="#E6F2FF" emissiveIntensity={0.35} />
+      <mesh position={[0, 1.02, -5.14]} material={mats.trim}>
+        <boxGeometry args={[30, 0.05, 0.07]} />
+      </mesh>
+      <mesh position={[0, 0.07, -5.13]} material={mats.trim}>
+        <boxGeometry args={[30, 0.14, 0.06]} />
+      </mesh>
+      {Array.from({ length: 9 }, (_, i) => (
+        <RoundedBox key={i} args={[1.1, 0.6, 0.02]} radius={0.01} smoothness={2} position={[(i - 4) * 1.4, 0.55, -5.15]} material={mats.trim} />
+      ))}
+
+      {/* ---------- 창문 (하늘 + 창틀 + 커튼) ---------- */}
+      <group position={[-1.6, 0, -5.12]}>
+        <mesh position={[0, 2.25, -0.01]} material={mats.sky}>
+          <planeGeometry args={[1.7, 1.9]} />
         </mesh>
-        <mesh position={[0, 2.4, 0]}>
-          <circleGeometry args={[0.9, 48, 0, Math.PI]} />
-          <meshStandardMaterial color="#E6F2FF" roughness={0.6} emissive="#E6F2FF" emissiveIntensity={0.35} />
+        {/* 창틀 */}
+        {(
+          [
+            [0, 3.22, 1.86, 0.08],
+            [0, 1.28, 1.86, 0.1],
+            [-0.9, 2.25, 0.08, 2.02],
+            [0.9, 2.25, 0.08, 2.02],
+            [0, 2.25, 0.05, 1.9],
+            [0, 2.25, 1.7, 0.05],
+          ] as const
+        ).map(([x, y, w, h], i) => (
+          <mesh key={i} position={[x, y, 0.02]} material={mats.trim} castShadow>
+            <boxGeometry args={[w, h, 0.07]} />
+          </mesh>
+        ))}
+        {/* 창턱 */}
+        <mesh position={[0, 1.22, 0.1]} material={mats.trim} castShadow receiveShadow>
+          <boxGeometry args={[2.05, 0.05, 0.22]} />
         </mesh>
-        <mesh position={[0, 1.95, 0.005]}>
-          <planeGeometry args={[0.05, 2.6]} />
-          <meshStandardMaterial color="#FFFFFF" roughness={0.7} />
-        </mesh>
-        <mesh position={[0, 1.8, 0.005]}>
-          <planeGeometry args={[1.8, 0.05]} />
-          <meshStandardMaterial color="#FFFFFF" roughness={0.7} />
+        {/* 커튼 */}
+        <mesh geometry={curtainGeo} material={mats.curtain} position={[-1.15, 1.95, 0.14]} />
+        <mesh geometry={curtainGeo} material={mats.curtain} position={[1.15, 1.95, 0.14]} />
+        <mesh position={[0, 3.42, 0.15]} rotation-z={Math.PI / 2} material={mats.frameWood}>
+          <cylinderGeometry args={[0.02, 0.02, 3.1, 12]} />
         </mesh>
       </group>
 
-      {/* 벽 액자 */}
-      <RoundedBox args={[0.8, 0.6, 0.05]} radius={0.04} smoothness={4} position={[-2.1, 2.1, -5.12]}>
-        <meshStandardMaterial color="#BFE8D6" roughness={0.7} />
-      </RoundedBox>
-      <mesh position={[2.1, 2.2, -5.12]}>
-        <circleGeometry args={[0.36, 48]} />
-        <meshStandardMaterial color="#FFE08A" roughness={0.7} />
-      </mesh>
+      {/* 발바닥 액자 2개 */}
+      <group position={[1.35, 2.15, -5.13]}>
+        <RoundedBox args={[0.78, 0.6, 0.05]} radius={0.015} smoothness={3} material={mats.frameWood} castShadow />
+        <mesh position={[0, 0, 0.027]} material={mats.art1}>
+          <planeGeometry args={[0.66, 0.48]} />
+        </mesh>
+      </group>
+      <group position={[2.25, 2.35, -5.13]}>
+        <RoundedBox args={[0.5, 0.62, 0.05]} radius={0.015} smoothness={3} material={mats.frameWood} castShadow />
+        <mesh position={[0, 0, 0.027]} material={mats.art2}>
+          <planeGeometry args={[0.4, 0.52]} />
+        </mesh>
+      </group>
 
       {/* ---------- 소품 ---------- */}
-      {/* 화분 */}
-      <group position={[-1.25, 0, -2.9]}>
-        <mesh position={[0, 0.22, 0]}>
-          <cylinderGeometry args={[0.22, 0.17, 0.44, 32]} />
-          <meshStandardMaterial color="#BFE3F2" roughness={0.6} />
-        </mesh>
-        <mesh position={[0, 0.62, 0]} scale={[0.32, 0.36, 0.32]}>
-          <sphereGeometry args={[1, 32, 24]} />
-          <meshStandardMaterial color="#9ED9B5" roughness={0.8} />
-        </mesh>
-        <mesh position={[0.14, 0.86, 0.05]} scale={[0.2, 0.22, 0.2]}>
-          <sphereGeometry args={[1, 24, 16]} />
-          <meshStandardMaterial color="#8CCFA6" roughness={0.8} />
-        </mesh>
+      <group position={[-1.35, 0, -2.9]} scale={1.6}>
+        <PottedPlant />
       </group>
-
-      {/* 푹신한 쿠션 */}
-      <group position={[1.3, 0, -2.6]}>
-        <mesh position={[0, 0.2, 0]} scale={[0.5, 0.22, 0.5]}>
-          <sphereGeometry args={[1, 40, 24]} />
-          <meshStandardMaterial color="#D9C8F5" roughness={0.85} />
-        </mesh>
-        <mesh position={[0, 0.27, 0]} scale={[0.36, 0.16, 0.36]}>
-          <sphereGeometry args={[1, 32, 20]} />
-          <meshStandardMaterial color="#E6DAFA" roughness={0.85} />
-        </mesh>
+      <group position={[1.35, -0.005, -2.55]} scale={1.35} rotation-y={0.3}>
+        <DogBed />
       </group>
-
-      {/* 장난감 공 */}
-      <mesh position={[0.95, 0.11, -1.25]}>
-        <sphereGeometry args={[0.11, 32, 20]} />
-        <meshStandardMaterial color="#FFCF6E" roughness={0.45} />
-      </mesh>
-      <mesh position={[0.95, 0.11, -1.25]} rotation={[0.4, 0.3, 0.9]}>
-        <torusGeometry args={[0.108, 0.012, 8, 40]} />
-        <meshStandardMaterial color="#FF8E7A" roughness={0.5} />
-      </mesh>
-
-      {/* 밥그릇 */}
-      <group position={[-0.95, 0, -1.4]}>
-        <mesh position={[0, 0.06, 0]}>
-          <cylinderGeometry args={[0.17, 0.13, 0.12, 32]} />
-          <meshStandardMaterial color="#FFB7C9" roughness={0.5} />
-        </mesh>
-        <mesh position={[0, 0.121, 0]} rotation-x={-Math.PI / 2}>
-          <circleGeometry args={[0.145, 32]} />
-          <meshStandardMaterial color="#C98B5E" roughness={0.9} />
-        </mesh>
+      <group position={[0.95, 0.12, -1.3]} rotation={[0.4, 0.8, 0.2]}>
+        <TennisBall radius={0.12} />
+      </group>
+      <group position={[-0.95, 0, -1.4]} scale={1.35}>
+        <FoodBowl />
+      </group>
+      <group position={[-0.5, 0, -1.75]} scale={1.3}>
+        <WaterBowl />
       </group>
     </group>
   );

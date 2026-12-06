@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { realLight } from '../lib/realLight';
 
 interface CameraBackgroundProps {
   stream: MediaStream | null;
@@ -63,6 +64,16 @@ export function CameraBackground({ stream, visible, mirrored = false }: CameraBa
 
     return undefined;
   }, [stream]);
+
+  // 현실 조명 분석용으로 영상 등록 (보이는 동안만)
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !visible || !stream) return undefined;
+    realLight.video = video;
+    return () => {
+      if (realLight.video === video) realLight.video = null;
+    };
+  }, [visible, stream]);
 
   return (
     <div

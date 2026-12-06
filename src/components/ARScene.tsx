@@ -5,6 +5,18 @@ import * as THREE from 'three';
 import type { PetActionType, PetCommand, PetProfile, PetStats, SceneMode } from '../types/pet';
 import { orientationState } from '../lib/orientation';
 import { AR_UNIT_FLOOR, arUnitForSurface } from '../lib/realAR';
+import { RealLightRig } from './RealLightRig';
+import { applyXRLightEstimate, sampleDrawable } from '../lib/realLight';
+
+/** WebXR 조명 추정 타입 (TS 기본 타입에 아직 없음) */
+interface XRLightProbe {
+  readonly probeSpace: XRSpace;
+}
+interface XRLightEstimate {
+  readonly sphericalHarmonicsCoefficients: Float32Array;
+  readonly primaryLightDirection: DOMPointReadOnly;
+  readonly primaryLightIntensity: DOMPointReadOnly;
+}
 import { CellState, SampleBuffer, SurfaceMap, activeSurface, makeSamplePattern, type SampleKind } from '../lib/surfaceMap';
 import type { XR8HitResult, XR8Reality, XR8Runtime } from '../lib/xr8';
 import { PetActor } from './PetActor';
@@ -56,8 +68,25 @@ function SceneLights() {
   return (
     <>
       <hemisphereLight args={['#FFF6EC', '#CDBDEB', 0.7]} />
-      {/* 키 라이트: 따뜻한 오른쪽 위 */}
-      <directionalLight position={[2.6, 4.2, 3.2]} intensity={1.55} color="#FFF0DE" />
+      {/* 키 라이트: 따뜻한 오른쪽 위 (방 바닥에 부드러운 그림자) */}
+      <directionalLight
+        position={[2.6, 4.2, 3.2]}
+        intensity={1.55}
+        color="#FFF0DE"
+        castShadow
+        shadow-mapSize-width={1024}
+        shadow-mapSize-height={1024}
+        shadow-camera-left={-3.2}
+        shadow-camera-right={3.2}
+        shadow-camera-top={3.2}
+        shadow-camera-bottom={-3.2}
+        shadow-camera-near={0.5}
+        shadow-camera-far={14}
+        shadow-bias={-0.0004}
+        shadow-normalBias={0.02}
+        shadow-radius={9}
+        shadow-blurSamples={16}
+      />
       {/* 림 라이트: 뒤쪽 차가운 빛으로 실루엣 분리 */}
       <directionalLight position={[-3, 2.6, -2.8]} intensity={0.8} color="#D7E5FF" />
       {/* 필 라이트: 왼쪽 앞 분홍빛 */}
@@ -228,6 +257,9 @@ function XRPlacementManager({
     /** 공간 지도용: 화면 여러 방향으로 쏘는 hit-test 광선들 */
     sampleSources: [] as XRHitTestSource[],
     sampleIndex: 0,
+    /** ARCore 조명 추정 */
+    lightProbe: null as XRLightProbe | null,
+    lightT: 0,
     buffer: new SampleBuffer(),
     /** 놓은 지점 기준 변환 (월드 → 지도 좌표) */
     placeInv: new THREE.Matrix4(),
@@ -264,6 +296,13 @@ function XRPlacementManager({
         st.hitSource = source ?? null;
       } catch {
         st.hitSource = null;
+      }
+      // 현실 조명 추정 (지원 기기만)
+      try {
+        const probe = await (session as XRSession & { requestLightProbe?: () => Promise<XRLightProbe> }).requestLightProbe?.();
+        if (!cancelled && probe) st.lightProbe = probe;
+      } catch {
+        st.lightProbe = null;
       }
       // 공간 지도용 광선: 화면 가로 4 × 세로 4 방향 (바닥 + 가구·벽 특징점까지)
       try {
@@ -342,6 +381,30 @@ function XRPlacementManager({
     const st = state.current;
     const reticle = reticleRef.current;
     if (!frame || !st.base || !st.hitSource || !reticle) return;
+
+    // 현실 조명 (0.25초마다)
+    st.lightT += 1;
+    if (st.lightProbe && st.lightT % 15 === 0) {
+      try {
+        const est = (frame as XRFrame & { getLightEstimate?: (p: XRLightProbe) => XRLightEstimate | null }).getLightEstimate?.(
+          st.lightProbe,
+        );
+        if (est) {
+          const refSpace = gl.xr.getReferenceSpace();
+          const pose = refSpace ? frame.getPose(st.lightProbe.probeSpace, refSpace) : null;
+          const d = est.primaryLightDirection;
+          const dir = new THREE.Vector3(d.x, d.y, d.z);
+          if (pose) {
+            const o = pose.transform.orientation;
+            dir.applyQuaternion(new THREE.Quaternion(o.x, o.y, o.z, o.w));
+          }
+          const it = est.primaryLightIntensity;
+          applyXRLightEstimate(est.sphericalHarmonicsCoefficients, { x: it.x, y: it.y, z: it.z }, dir);
+        }
+      } catch {
+        /* 조명 추정 실패 → 기본 조명 유지 */
+      }
+    }
 
     // 공간 지도 샘플링: 매 프레임 광선 5개씩 돌아가며 (월드 좌표로 모아 두고, 놓은 뒤엔 지도에도 바로 반영)
     if (st.sampleSources.length) {
@@ -592,7 +655,16 @@ function XR8Bridge({
       camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
     };
 
+    let lastLightSample = 0;
     runtime.onRender = (reality) => {
+      // 현실 조명 분석: 엔진이 방금 카메라 영상을 그린 캔버스를 0.3초마다 작게 읽음
+      const nowMs = performance.now();
+      if (nowMs - lastLightSample > 300) {
+        lastLightSample = nowMs;
+        const c = runtime.canvas;
+        const rect = c.getBoundingClientRect();
+        sampleDrawable(c, c.width, c.height, rect.width || c.width, rect.height || c.height);
+      }
       applyFrame(reality);
       // ⚠️ 타임스탬프를 넘기지 않음.
       // R3F 는 frameloop='never' 에서 숫자를 받으면 내부 시계(ms 기준 Clock)와 단위를 섞어 delta 를 계산함:
@@ -684,6 +756,8 @@ export function ARScene({
   };
 
   const unit = inXR ? xrUnit : 1;
+  /** 배경이 실제 카메라 영상인지 (일반 카메라 모드 또는 실제 공간 AR) */
+  const realCamera = inXR || mode === 'camera';
 
   return (
     <div className="absolute inset-0 touch-none" style={{ touchAction: 'none' }}>
@@ -701,6 +775,8 @@ export function ARScene({
           toneMappingExposure: 1.15,
         }}
         dpr={[1, 2]}
+        // 부드러운 그림자 (VSM: 가장자리가 자연스럽게 번짐)
+        shadows="variance"
         camera={{ position: CAMERA_POSITION, fov: CAMERA_FOV, near: 0.02, far: 80 }}
         onCreated={({ gl, camera }) => {
           // 카메라 모드에서 뒤의 <video>가 비쳐 보이도록 완전 투명하게 클리어
@@ -711,12 +787,18 @@ export function ARScene({
           camera.layers.enable(FUR_LAYER); // 털 셸 레이어 보이기 (접지 그림자 계산에서는 제외됨)
         }}
       >
-        <SceneLights />
+        {realCamera ? (
+          // 카메라 영상 위: 실제 방의 색·밝기·빛 방향에 맞춘 조명 + 그림자
+          <RealLightRig unit={unit} sampleVideo={!inXR} />
+        ) : (
+          <>
+            <SceneLights />
+            {/* PBR 반사광 (apartment 프리셋, 로딩 실패 시 대체 환경맵으로 자동 전환) */}
+            <PetEnvironment />
+          </>
+        )}
 
         {mode === 'studio' && !inXR && <StudioBackground />}
-
-        {/* PBR 반사광 (apartment 프리셋, 로딩 실패 시 대체 환경맵으로 자동 전환) */}
-        <PetEnvironment />
 
         <PetActor
           // 일반 모드 ↔ 실제 공간 AR 전환 시 크기 단위가 달라지므로 새로 마운트
@@ -745,7 +827,7 @@ export function ARScene({
           <ContactShadows
             key={inXR ? 'xr-shadow' : 'screen-shadow'}
             position={[0, 0, 0]}
-            opacity={inXR ? 0.6 : 0.55}
+            opacity={inXR ? 0.62 : realCamera ? 0.58 : 0.55}
             scale={inXR ? 4 : 6}
             blur={inXR ? 2.6 : 2.2}
             far={inXR ? 1 : 3}

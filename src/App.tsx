@@ -208,7 +208,7 @@ export default function App() {
       setPhase('main');
       sound.unlock();
       window.setTimeout(() => sound.voice(next.species, 'call'), 600);
-      showToast(saved ? `${josa(next.name, '이/가')} 찾아왔어요!` : '저장 공간에 접근할 수 없어 이번 방문에만 기억해요');
+      showToast(saved ? `${josa(next.name, '이/가')} 새 집에 도착했어요!` : '저장 공간에 접근할 수 없어 이번 방문에만 기억해요');
     },
     [showToast],
   );

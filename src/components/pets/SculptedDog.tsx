@@ -19,7 +19,7 @@ import { BlinkTimer } from '../../lib/blink';
  * ===================================================================== */
 
 const SHELLS = 12;
-const FUR_LENGTH = 0.017;
+const FUR_LENGTH = 0.013;
 const FUR_DENSITY = 210;
 
 const COAT = '#C8733A';

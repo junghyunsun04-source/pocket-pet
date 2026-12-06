@@ -49,6 +49,8 @@ export interface XR8Runtime {
   /** 화면 좌표(0~1)에서 실제 공간의 점 찾기 */
   hitTest: (x: number, y: number, types?: XR8HitResult['type'][]) => XR8HitResult[];
   stop: () => void;
+  /** 엔진이 카메라 영상을 그리는 캔버스 (현실 조명 분석용) */
+  canvas: HTMLCanvasElement;
 }
 
 const ENGINE_SRC = `${import.meta.env.BASE_URL}external/xr/xr.js`;
@@ -160,6 +162,7 @@ export function startXR8(XR8: XR8Api, canvas: HTMLCanvasElement, cb: XR8Callback
 
   const runtime: XR8Runtime = {
     onRender: null,
+    canvas,
     hitTest: (x, y, types = ['FEATURE_POINT', 'ESTIMATED_SURFACE', 'DETECTED_SURFACE']) => {
       try {
         return (XR8.XrController.hitTest(x, y, types) ??

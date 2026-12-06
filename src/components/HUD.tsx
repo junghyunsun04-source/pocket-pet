@@ -249,7 +249,15 @@ export function HUD({
               )}
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-[16px] font-extrabold leading-tight text-pet-ink">{profile.name}</span>
+              <span className="flex items-baseline gap-1.5">
+                <span className="truncate text-[16px] font-extrabold leading-tight text-pet-ink">{profile.name}</span>
+                {/* 입양한 날부터 함께한 날 (입양일 = 1일째) */}
+                {profile.createdAt > 1e12 && (
+                  <span className="shrink-0 rounded-full bg-pet-coral/12 px-1.5 py-px text-[10px] font-bold text-pet-coral">
+                    함께한 지 {Math.max(1, Math.floor((Date.now() - new Date(profile.createdAt).setHours(0, 0, 0, 0)) / 86400000) + 1)}일
+                  </span>
+                )}
+              </span>
               <span className="block truncate text-[11px] font-medium leading-tight text-pet-ink/60">{mood}</span>
             </span>
           </button>

@@ -110,7 +110,7 @@ export function createFurShellMaterial({ shell, length, density, droop = 0.35 }:
           float avgCover = 0.62 * (1.0 - uShell * 0.8);
           a = mix(a, avgCover, lod);
           // 바깥 셸일수록 옅게 → 실루엣이 부드러운 솜털처럼
-          a *= mix(0.9, 0.45, uShell) * smoothstep(0.03, 0.3, vFurMask);
+          a *= mix(0.92, 0.32, uShell) * smoothstep(0.03, 0.3, vFurMask);
           if (a < 0.008) discard;
           diffuseColor.a = a;
           // 뿌리는 살짝 어둡게, 끝은 살짝 밝게 (털 사이 그림자)

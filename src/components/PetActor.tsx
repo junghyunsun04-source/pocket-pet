@@ -104,6 +104,8 @@ export function PetActor({
 
   /* ---------- refs ---------- */
   const petRef = useRef<THREE.Group>(null);
+  /** 그림자 드리우기 설정을 다시 훑을 때까지 남은 프레임 */
+  const shadowScan = useRef(0);
   const treatRef = useRef<THREE.Group>(null);
   const toyRef = useRef<THREE.Group>(null);
   const particles = useRef<ParticleApi>(null);
@@ -1168,6 +1170,24 @@ export function PetActor({
       pet.position.set(c.x, c.lift * LIFT_HEIGHT * c.scale + c.hop, c.z);
       pet.rotation.y = c.rotationY;
       pet.scale.setScalar(c.scale);
+    }
+
+    // 그림자 드리우기: 모델(특히 GLB·몸 메시)이 늦게 붙어도 반영되도록 가끔 훑어봄
+    shadowScan.current -= 1;
+    if (shadowScan.current <= 0) {
+      shadowScan.current = 45;
+      const mark = (o: THREE.Object3D) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh) return;
+        // 털 셸(카메라 전용 레이어)·투명한 눈 표면은 제외
+        if (m.layers.mask & (1 << 3) && !(m.layers.mask & 1)) return;
+        const mat = m.material as THREE.Material;
+        if (mat && (mat as THREE.Material).transparent) return;
+        m.castShadow = true;
+      };
+      pet?.traverse(mark);
+      treatRef.current?.traverse(mark);
+      toyRef.current?.traverse(mark);
     }
   });
 
