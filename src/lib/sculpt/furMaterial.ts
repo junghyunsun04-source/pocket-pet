@@ -8,6 +8,8 @@ import * as THREE from 'three';
  *  - 뿌리는 어둡고 끝은 밝게 → 털 사이 그림자(자기 그림자) 표현
  *  - furMask 로 부위별 털 길이 조절 (눈·코 주변 0, 꼬리·목둘레 풍성)
  *  - 스키닝 후에 부풀리므로 뼈 애니메이션과 그대로 맞물림
+ *  - 화면에서 털 가닥이 한 픽셀보다 가늘어지면(멀리 있거나 작게 보일 때) 가닥 무늬 대신
+ *    평균 밀도로 부드럽게 바꿔서, TV 노이즈처럼 자글자글해 보이지 않게 함
  */
 
 /** 털 셸만 그리는 레이어 (ContactShadows 깊이 렌더에서 제외해 성능 절약) */
@@ -30,7 +32,9 @@ export function createFurShellMaterial({ shell, length, density, droop = 0.35 }:
     roughness: 0.92,
     metalness: 0,
   });
-  mat.alphaToCoverage = true; // MSAA 로 털 가장자리를 부드럽게
+  // 반투명 블렌딩: 안쪽 셸부터 차례로 겹쳐 그려 부드러운 털 (alphaToCoverage 는 폰에서 점점이 깨져 보여 사용 안 함)
+  mat.transparent = true;
+  mat.depthWrite = false;
   mat.userData.shell = shell;
 
   mat.onBeforeCompile = (shader) => {
@@ -84,32 +88,37 @@ export function createFurShellMaterial({ shell, length, density, droop = 0.35 }:
         {
           if (vFurMask < 0.03) discard;
           vec3 fn = normalize(vFurN);
-          // 털 가닥 = 피부 법선 방향의 가는 원기둥.
-          // 3D 격자를 구로 자르면 곡면에서 등고선 무늬가 생기므로, 접평면 거리만 사용하고
-          // 반 칸 어긋난 두 격자를 겹쳐 격자 경계(이음새)가 눈에 띄지 않게 함
+          // 털 가닥 = 피부 법선 방향의 가는 원기둥 (접평면 거리 + 반 칸 어긋난 두 격자)
           float a = 0.0;
           for (int g = 0; g < 2; g++) {
             vec3 q = vFurPos * uDensity + float(g) * vec3(0.5, 0.37, 0.71);
             vec3 cell = floor(q);
             float rnd = furHash(cell + float(g) * 31.0);
             vec3 jitter = vec3(rnd, fract(rnd * 7.31), fract(rnd * 13.7)) - 0.5;
-            vec3 f = fract(q) - 0.5 - jitter * 0.4;
+            vec3 f = fract(q) - 0.5 - jitter * 0.35;
             f -= dot(f, fn) * fn;
-            float strandLen = 0.6 + 0.4 * rnd;
+            float strandLen = 0.65 + 0.35 * rnd;
             float h = uShell / strandLen;
             if (h <= 1.0) {
-              float radius = 0.46 * (1.0 - h * 0.75);
-              a = max(a, 1.0 - smoothstep(radius - 0.16, radius, length(f)));
+              float radius = 0.5 * (1.0 - h * 0.7);
+              a = max(a, 1.0 - smoothstep(radius - 0.26, radius, length(f)));
             }
           }
-          if (a < 0.02) discard;
+          // 화면상 털 가닥 간격(픽셀) — 1~2픽셀보다 촘촘하면 가닥 대신 평균 덮임 정도로 (안티에일리어싱)
+          float cellsPerPixel = length(fwidth(vFurPos)) * uDensity;
+          float lod = smoothstep(0.22, 0.8, cellsPerPixel);
+          float avgCover = 0.62 * (1.0 - uShell * 0.8);
+          a = mix(a, avgCover, lod);
+          // 바깥 셸일수록 옅게 → 실루엣이 부드러운 솜털처럼
+          a *= mix(0.9, 0.45, uShell) * smoothstep(0.03, 0.3, vFurMask);
+          if (a < 0.008) discard;
           diffuseColor.a = a;
-          // 뿌리는 어둡게, 끝은 밝게 (털 사이 그림자)
-          diffuseColor.rgb *= mix(0.86, 1.0, uShell);
+          // 뿌리는 살짝 어둡게, 끝은 살짝 밝게 (털 사이 그림자)
+          diffuseColor.rgb *= mix(0.9, 1.02, uShell);
         }`,
       );
   };
   // 모든 셸이 같은 셰이더 프로그램을 공유하도록 (uniform 값만 다름)
-  mat.customProgramCacheKey = () => 'pocketpet-fur-shell-v2';
+  mat.customProgramCacheKey = () => 'pocketpet-fur-shell-v3';
   return mat;
 }

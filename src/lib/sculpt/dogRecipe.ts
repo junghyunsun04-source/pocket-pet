@@ -185,14 +185,15 @@ function dogColor(p: THREE.Vector3, n: THREE.Vector3, out: THREE.Color) {
   const forehead = inHead * ss(y, 0.92, 0.98) * 0.5;
 
   // 자연스러운 얼룩 변화
-  const nz = noise3(x * 18, y * 18, z * 18) * 0.6 + noise3(x * 55, y * 55, z * 55) * 0.4;
+  // (고주파 무늬는 자글자글한 노이즈처럼 보여서 부드러운 저주파만 사용)
+  const nz = noise3(x * 7, y * 7, z * 7) * 0.55 + noise3(x * 16, y * 16, z * 16) * 0.45;
 
   out.copy(RED).lerp(RED_LIGHT, clamp01(nz * 0.8 - 0.1));
   out.lerp(SADDLE, clamp01(Math.max(saddle, tailTop, forehead) * 0.75));
   tmpA.copy(CREAM).lerp(CREAM_WARM, clamp01(nz - 0.2));
   out.lerp(tmpA, clamp01(cream));
   // 털끝 밝기 변화
-  out.multiplyScalar(0.94 + nz * 0.1);
+  out.multiplyScalar(0.96 + nz * 0.06);
 }
 
 /* ---------- 털 길이 (얼굴은 짧고, 목 주변·꼬리는 풍성) ---------- */
