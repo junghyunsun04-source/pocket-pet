@@ -347,7 +347,7 @@ export function SculptedDog({ lifted, driver }: { lifted: boolean; driver?: PetA
   useFrame(({ clock }, delta) => {
     const d = (driver ?? fallbackDriver).current;
     const s = st.current;
-    const dt = Math.min(delta, 0.1);
+    const dt = Math.max(0, Math.min(delta, 0.1));
     const t = clock.elapsedTime + s.phase;
     const now = clock.elapsedTime;
     const damp = THREE.MathUtils.damp;

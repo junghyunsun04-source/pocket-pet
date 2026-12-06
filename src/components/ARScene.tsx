@@ -91,7 +91,7 @@ function ParallaxRig() {
   }, [camera, size]);
 
   useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.1);
+    const dt = Math.max(0, Math.min(delta, 0.1));
     const o = orientationState;
     const targetYaw = o.enabled ? THREE.MathUtils.degToRad(o.yaw) * 0.32 : 0;
     const targetPitch = o.enabled ? THREE.MathUtils.degToRad(o.pitch) * 0.22 : 0;
@@ -217,6 +217,10 @@ function XRPlacementManager({
   }, [gl, replaceSignal]);
 
   useFrame((_, __, frame?: XRFrame) => {
+    // WebXR 은 시점(view)마다 카메라를 새로 만들고 레이어를 0번만 켜 둠 → 털 셸(FUR_LAYER)이 안 그려짐.
+    // 매 프레임 시점 카메라에 털 레이어를 켜 줌 (값만 바꾸는 가벼운 작업)
+    for (const cam of gl.xr.getCamera().cameras) cam.layers.enable(FUR_LAYER);
+
     const st = state.current;
     const reticle = reticleRef.current;
     if (!frame || !st.base || !st.hitSource || !reticle) return;
@@ -398,8 +402,12 @@ function XR8Bridge({
 
     runtime.onRender = (reality) => {
       applyFrame(reality);
-      // ⚠️ R3F 의 advance 는 "초" 단위 타임스탬프를 받음 (ms 를 넘기면 애니메이션 시계가 프레임마다 16초씩 튀어 귀·꼬리가 파바박 떨림)
-      advance(performance.now() / 1000);
+      // ⚠️ 타임스탬프를 넘기지 않음.
+      // R3F 는 frameloop='never' 에서 숫자를 받으면 내부 시계(ms 기준 Clock)와 단위를 섞어 delta 를 계산함:
+      //   - ms 를 넘기면 delta 가 매 프레임 +16초 → 귀·꼬리가 파바박 떨림
+      //   - 초를 넘기면 둘째 프레임부터 delta 가 −수십 초 → 스프링·감쇠가 발산해 펫이 사라짐
+      // 타임스탬프 없이 부르면 R3F 가 Clock.getDelta() 로 정상적인 초 단위 delta 를 줌.
+      advance(undefined as unknown as number);
     };
 
     const onTap = () => {

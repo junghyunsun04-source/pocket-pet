@@ -539,7 +539,7 @@ export function PetActor({
    * 매 프레임
    * ===================================================================== */
   useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.1);
+    const dt = Math.max(0, Math.min(delta, 0.1));
     const t = now();
     const s = sim.current;
     const d = driver.current;

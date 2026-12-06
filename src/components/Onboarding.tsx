@@ -32,7 +32,7 @@ function Turntable({ species, spinRef }: { species: PetSpecies; spinRef: React.M
   useFrame((state, delta) => {
     const g = groupRef.current;
     if (!g) return;
-    const dt = Math.min(delta, 0.1);
+    const dt = Math.max(0, Math.min(delta, 0.1));
     const spin = spinRef.current;
 
     if (!spin.dragging) {

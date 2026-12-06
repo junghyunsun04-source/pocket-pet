@@ -193,7 +193,7 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
     const s = state.current;
     const t = clock.elapsedTime + s.phase;
     const clockT = clock.elapsedTime;
-    const dt = Math.min(delta, 0.1);
+    const dt = Math.max(0, Math.min(delta, 0.1));
     const damp = THREE.MathUtils.damp;
 
     /* ---------- 드라이버 목표값을 부드럽게 따라가기 ---------- */

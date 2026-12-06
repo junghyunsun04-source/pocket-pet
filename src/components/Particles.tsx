@@ -223,7 +223,7 @@ export const Particles = forwardRef<ParticleApi, { unit?: number }>(function Par
   );
 
   useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.1);
+    const dt = Math.max(0, Math.min(delta, 0.1));
     (Object.keys(pools) as ParticleKind[]).forEach((kind) => {
       for (const slot of pools[kind]) {
         const mesh = slot.mesh;
