@@ -15,6 +15,10 @@ import { ARScene } from './components/ARScene';
 import { StartScreen } from './components/StartScreen';
 import { Onboarding } from './components/Onboarding';
 import { HUD } from './components/HUD';
+import { prewarmSculpt } from './lib/sculpt/prewarm';
+import { PhotoCardSheet } from './components/PhotoCardSheet';
+import { capturePhoto, type CapturedPhoto } from './lib/photoCapture';
+import type { CardInfo } from './lib/photoCard';
 import { ConfirmDialog } from './components/ConfirmDialog';
 
 const HINT_DURATION_MS = 7000;
@@ -33,6 +37,13 @@ function fallbackMessage(status: CameraStatus): string | null {
 
 export default function App() {
   const [profile, setProfile] = useState<PetProfile | null>(() => loadPetProfile());
+  // 강아지·고양이 3D 몸을 백그라운드에서 미리 만들어 두기 (첫 화면에서 멈칫하지 않게)
+  useEffect(() => {
+    const first = profileRef.current?.species === 'cat' ? 'cheese-cat-v1' : 'shiba-v1';
+    const second = first === 'shiba-v1' ? 'cheese-cat-v1' : 'shiba-v1';
+    void prewarmSculpt(first).then(() => prewarmSculpt(second));
+  }, []);
+
   const [phase, setPhase] = useState<AppPhase>('start');
   const [resetSignal, setResetSignal] = useState(0);
   const [showHint, setShowHint] = useState(true);
@@ -309,20 +320,47 @@ export default function App() {
     showToast(`${josa(petName, '이/가')} 기지개를 켜며 일어났어요!`);
   }, [pet, petName, showToast]);
 
-  /** 3단계 연결용: 지금은 셔터 사운드 + 플래시 연출만. 다음 단계에서 canvas.toDataURL() 로 포토카드 생성 */
-  const handlePhotoCard = useCallback(() => {
-    sound.unlock();
-    sound.shutter();
-    setFlashKey((k) => k + 1);
-    showToast('찰칵! 포토카드 꾸미기는 다음 업데이트에서 열려요');
-  }, [showToast]);
+  /* ---------- 포토카드 · 공유 ---------- */
+  const [cardPhoto, setCardPhoto] = useState<CapturedPhoto | null>(null);
+  const [cardInfo, setCardInfo] = useState<CardInfo | null>(null);
+  const [cardIntent, setCardIntent] = useState<'save' | 'share'>('save');
 
-  /** 3단계 연결용: 다음 단계에서 포토카드 이미지 + Web Share API 연결 */
-  const handleShare = useCallback(() => {
-    sound.unlock();
+  const openPhotoCard = useCallback(
+    (intent: 'save' | 'share') => {
+      if (!profile) return;
+      sound.unlock();
+      sound.shutter();
+      // 화면(카메라 + 3D)을 먼저 찍고 나서 플래시 (플래시가 사진에 찍히지 않게)
+      void capturePhoto().then((photo) => {
+        setFlashKey((k) => k + 1);
+        if (!photo) {
+          showToast('사진을 찍지 못했어요. 잠시 후 다시 시도해 주세요');
+          return;
+        }
+        const now = new Date();
+        const start = new Date(profile.createdAt > 1e12 ? profile.createdAt : Date.now());
+        start.setHours(0, 0, 0, 0);
+        setCardInfo({
+          name: profile.name,
+          species: profile.species,
+          titles: [...pet.titles],
+          mood: pet.mood,
+          stats: { ...pet.stats },
+          days: Math.max(1, Math.floor((now.getTime() - start.getTime()) / 86400000) + 1),
+          date: now,
+        });
+        setCardIntent(intent);
+        setCardPhoto(photo);
+      });
+    },
+    [profile, pet.titles, pet.mood, pet.stats, showToast],
+  );
+  const handlePhotoCard = useCallback(() => openPhotoCard('save'), [openPhotoCard]);
+  const handleShare = useCallback(() => openPhotoCard('share'), [openPhotoCard]);
+  const closePhotoCard = useCallback(() => {
     sound.tap();
-    showToast('공유하기는 다음 업데이트에서 열려요');
-  }, [showToast]);
+    setCardPhoto(null);
+  }, []);
 
   /* ---------- 실제 공간에 놓기 ---------- */
   /** 아이폰 예비 수단: 애플 AR Quick Look (정지 모델) */
@@ -626,6 +664,11 @@ export default function App() {
         onConfirm={handleConfirmChangePet}
         onCancel={handleCancelChangePet}
       />
+
+      {/* 포토카드 미리보기 · 저장 · 공유 */}
+      {cardPhoto && (
+        <PhotoCardSheet photo={cardPhoto} info={cardInfo} intent={cardIntent} onClose={closePhotoCard} onToast={showToast} />
+      )}
 
       {/* 셔터 플래시 */}
       {flashKey > 0 && <div key={flashKey} className="pointer-events-none absolute inset-0 z-50 animate-flash bg-white" />}

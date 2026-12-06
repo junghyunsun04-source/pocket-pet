@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, advance, useFrame, useThree } from '@react-three/fiber';
-import { ContactShadows } from '@react-three/drei';
+import { ContactShadows, PerformanceMonitor } from '@react-three/drei';
 import * as THREE from 'three';
 import type { PetActionType, PetCommand, PetProfile, PetStats, SceneMode } from '../types/pet';
 import { orientationState } from '../lib/orientation';
 import { AR_UNIT_FLOOR, arUnitForSurface } from '../lib/realAR';
 import { RealLightRig } from './RealLightRig';
+import { captureBridge, fulfillEngineCapture } from '../lib/photoCapture';
 import { applyXRLightEstimate, sampleDrawable } from '../lib/realLight';
 
 /** WebXR 조명 추정 타입 (TS 기본 타입에 아직 없음) */
@@ -672,6 +673,8 @@ function XR8Bridge({
       //   - 초를 넘기면 둘째 프레임부터 delta 가 −수십 초 → 스프링·감쇠가 발산해 펫이 사라짐
       // 타임스탬프 없이 부르면 R3F 가 Clock.getDelta() 로 정상적인 초 단위 delta 를 줌.
       advance(undefined as unknown as number);
+      // 포토카드 요청이 있으면 지금(카메라 영상 + 3D 가 막 그려진 프레임) 캡처
+      fulfillEngineCapture();
     };
 
     const onTap = () => {
@@ -679,9 +682,11 @@ function XR8Bridge({
     };
     gl.domElement.addEventListener('pointerup', onTap);
 
+    captureBridge.engineCanvas = runtime.canvas;
     return () => {
       runtime.onRender = null;
       activeSurface.map = null;
+      if (captureBridge.engineCanvas === runtime.canvas) captureBridge.engineCanvas = null;
       gl.domElement.removeEventListener('pointerup', onTap);
       camera.manual = false;
       setFrameloop('always');
@@ -713,6 +718,27 @@ function XR8Bridge({
       </mesh>
     </group>
   );
+}
+
+/** 사진 찍기용으로 렌더러·카메라를 바깥에 알려 줌 */
+function CaptureBridge({ webxr }: { webxr: boolean }) {
+  const gl = useThree((s) => s.gl);
+  const camera = useThree((s) => s.camera);
+  const scene = useThree((s) => s.scene);
+  useEffect(() => {
+    captureBridge.gl = gl;
+    captureBridge.camera = camera;
+    captureBridge.scene = scene;
+    captureBridge.webxr = webxr;
+    return () => {
+      if (captureBridge.gl === gl) {
+        captureBridge.gl = null;
+        captureBridge.camera = null;
+      }
+      captureBridge.webxr = false;
+    };
+  }, [gl, camera, scene, webxr]);
+  return null;
 }
 
 /* =====================================================================
@@ -759,6 +785,13 @@ export function ARScene({
   /** 배경이 실제 카메라 영상인지 (일반 카메라 모드 또는 실제 공간 AR) */
   const realCamera = inXR || mode === 'camera';
 
+  /**
+   * 성능 자동 조절: 프레임이 떨어지면 렌더 해상도를 낮추고, 여유가 생기면 다시 올림
+   * (털 셸·부드러운 그림자는 화소 수에 비례해 무거워서 해상도가 가장 효과가 큼)
+   */
+  const maxDpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+  const [dpr, setDpr] = useState(maxDpr);
+
   return (
     <div className="absolute inset-0 touch-none" style={{ touchAction: 'none' }}>
       <Canvas
@@ -774,7 +807,7 @@ export function ARScene({
           toneMapping: THREE.ACESFilmicToneMapping,
           toneMappingExposure: 1.15,
         }}
-        dpr={[1, 2]}
+        dpr={dpr}
         // 부드러운 그림자 (VSM: 가장자리가 자연스럽게 번짐)
         shadows="variance"
         camera={{ position: CAMERA_POSITION, fov: CAMERA_FOV, near: 0.02, far: 80 }}
@@ -837,6 +870,15 @@ export function ARScene({
         )}
 
         {inXR && xrPlaced && <SurfaceMapViz />}
+
+        <CaptureBridge webxr={Boolean(xrSession)} />
+
+        <PerformanceMonitor
+          flipflops={4}
+          onDecline={() => setDpr((d) => Math.max(1, Math.round((d - 0.25) * 4) / 4))}
+          onIncline={() => setDpr((d) => Math.min(maxDpr, Math.round((d + 0.25) * 4) / 4))}
+          onFallback={() => setDpr(1)}
+        />
 
         {xrSession ? (
           <XRPlacementManager

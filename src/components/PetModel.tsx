@@ -8,7 +8,7 @@ import { createAnimDriver } from '../types/pet';
 import { SafeBoundary } from './SafeBoundary';
 import { BlinkTimer } from '../lib/blink';
 import { EarSpring, nextTwitchTime } from '../lib/earSpring';
-import { SculptedDog } from './pets/SculptedDog';
+import { SculptedPet } from './pets/SculptedDog';
 
 /* =====================================================================
  * 공용 지오메트리 (모듈 단위 1회 생성 → 모든 메시가 공유, 메모리 절약)
@@ -769,11 +769,15 @@ function GLBPet({ url, animationName, driver }: { url: string; animationName?: s
  * 좌표계: 정면 +Z, 바닥 y = 0, 높이 약 1.0 단위
  */
 export function PetModel({ species, glbUrl, animationName, lifted = false, driver }: PetModelProps) {
+  // 강아지·고양이 모두 고퀄리티 조각 모델 (털 셸 + 뼈 애니메이션).
+  // 고양이는 만에 하나 조각 모델이 실패하면 예전 간단한 모델로 대신 보여 줌
   const procedural =
     species === 'dog' ? (
-      <SculptedDog lifted={lifted} driver={driver} />
+      <SculptedPet species="dog" lifted={lifted} driver={driver} />
     ) : (
-      <ProceduralCat lifted={lifted} driver={driver} />
+      <SafeBoundary fallback={<ProceduralCat lifted={lifted} driver={driver} />} label="sculpted-cat">
+        <SculptedPet species="cat" lifted={lifted} driver={driver} />
+      </SafeBoundary>
     );
 
   if (!glbUrl) return procedural;

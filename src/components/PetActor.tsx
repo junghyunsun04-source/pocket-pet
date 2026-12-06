@@ -21,9 +21,9 @@ import { TOY_RADIUS, TREAT_REST_Y, Toy3D, Treat3D } from './PlayProps';
 /** 펫을 들어 올렸을 때 높이 (스케일 1 기준) */
 const LIFT_HEIGHT = 0.14;
 /** 펫 원점 → 입(주둥이)까지 거리 (스케일 1 기준) — 강아지는 주둥이가 길어서 더 멂 */
-const MOUTH_REACH = { dog: 0.6, cat: 0.42 } as const;
+const MOUTH_REACH = { dog: 0.6, cat: 0.47 } as const;
 /** 머리 위치 (파티클 기준점, 스케일 1 기준) */
-const HEAD_POS = { dog: { y: 0.9, z: 0.42 }, cat: { y: 0.98, z: 0.3 } } as const;
+const HEAD_POS = { dog: { y: 0.9, z: 0.42 }, cat: { y: 0.8, z: 0.4 } } as const;
 /** 간식 비행 시간 / 중력 */
 const TREAT_FLIGHT = 0.8;
 const TREAT_GRAVITY = -7;

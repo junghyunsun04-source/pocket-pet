@@ -230,10 +230,40 @@ const cache = new Map<string, SculptResult>();
 /**
  * 레시피 → 스킨·컬러가 들어간 BufferGeometry (같은 키는 1회만 생성해 재사용)
  */
+/** 메시 생성 결과 (워커에서 넘겨받을 수 있는 순수 배열) */
+export interface SculptArrays {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array;
+  furMask: Float32Array;
+  skinIndex: Uint16Array;
+  skinWeight: Float32Array;
+  indices: Uint32Array;
+}
+
 export function buildSculpt(key: string, recipe: SculptRecipe): SculptResult {
   const hit = cache.get(key);
   if (hit) return hit;
+  const result = geometryFromArrays(computeSculptArrays(recipe), recipe);
+  cache.set(key, result);
+  return result;
+}
 
+/** 워커가 미리 만들어 둔 결과를 캐시에 넣기 */
+export function storeSculpt(key: string, arrays: SculptArrays, recipe: SculptRecipe): SculptResult {
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const result = geometryFromArrays(arrays, recipe);
+  cache.set(key, result);
+  return result;
+}
+
+export function hasSculpt(key: string): boolean {
+  return cache.has(key);
+}
+
+/** 레시피 → 정점·법선·색·털길이·스킨 배열 (무거운 계산, 워커에서도 실행 가능) */
+export function computeSculptArrays(recipe: SculptRecipe): SculptArrays {
   const { prims, bones } = recipe;
   const raw = surfaceNets(prims, recipe.bounds, recipe.voxel);
   const count = raw.positions.length / 3;
@@ -313,6 +343,11 @@ export function buildSculpt(key: string, recipe: SculptRecipe): SculptResult {
     }
   }
 
+  return { positions, normals, colors, furMask, skinIndex, skinWeight, indices: raw.indices };
+}
+
+function geometryFromArrays(a: SculptArrays, recipe: SculptRecipe): SculptResult {
+  const { positions, normals, colors, furMask, skinIndex, skinWeight } = a;
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
@@ -322,16 +357,14 @@ export function buildSculpt(key: string, recipe: SculptRecipe): SculptResult {
   geometry.setAttribute('skinWeight', new THREE.BufferAttribute(skinWeight, 4));
   // 털 패턴이 피부에 붙어 다니도록 기본 자세 좌표를 따로 보관
   geometry.setAttribute('restPosition', new THREE.BufferAttribute(new Float32Array(positions), 3));
-  geometry.setIndex(new THREE.BufferAttribute(raw.indices, 1));
+  geometry.setIndex(new THREE.BufferAttribute(a.indices, 1));
   geometry.computeBoundingSphere();
   geometry.computeBoundingBox();
 
-  const result: SculptResult = {
+  return {
     geometry,
-    bonePositions: bones.map((b) => new THREE.Vector3(...b.pos)),
+    bonePositions: recipe.bones.map((b) => new THREE.Vector3(...b.pos)),
   };
-  cache.set(key, result);
-  return result;
 }
 
 /** 레시피의 뼈 목록으로 THREE.Skeleton 생성 (부모 기준 지역 좌표로 변환) */
