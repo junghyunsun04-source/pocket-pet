@@ -486,11 +486,15 @@ export default function App() {
   );
 
   const handleXRPlacedChange = useCallback(
-    (placed: boolean) => {
+    (placed: boolean, onTable?: boolean) => {
       setXrPlaced(placed);
       if (placed && profile) {
         sound.voice(profile.species, 'call');
-        showToast(`${josa(profile.name, '이/가')} 진짜 바닥 위에 나타났어요!`);
+        showToast(
+          onTable
+            ? `${josa(profile.name, '이/가')} 책상 위에 쏙 나타났어요!`
+            : `${josa(profile.name, '이/가')} 진짜 바닥 위에 나타났어요!`,
+        );
       }
     },
     [profile, showToast],

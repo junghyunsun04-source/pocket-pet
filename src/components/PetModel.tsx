@@ -6,6 +6,7 @@ import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js
 import type { PetAnimDriver, PetAnimDriverRef, PetModelProps } from '../types/pet';
 import { createAnimDriver } from '../types/pet';
 import { SafeBoundary } from './SafeBoundary';
+import { BlinkTimer } from '../lib/blink';
 import { EarSpring, nextTwitchTime } from '../lib/earSpring';
 import { SculptedDog } from './pets/SculptedDog';
 
@@ -180,9 +181,7 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
     lie: 0,
     bow: 0,
     gaitPhase: 0,
-    blinkNext: 1.2 + Math.random() * 2,
-    blinkStart: -1,
-    blinkDouble: false,
+    blink: new BlinkTimer(),
     twitchNext: 4 + Math.random() * 4,
     earSprings: null as EarSpring[] | null,
   });
@@ -263,23 +262,7 @@ function usePetAnimation(refs: RigRefs, opts: RigOptions) {
     }
 
     /* ---------- 눈: 깜빡임 + 반달 눈(기쁨) + 감은 눈(수면) ---------- */
-    let blinkOpen = 1;
-    if (s.blinkStart < 0 && clockT >= s.blinkNext) s.blinkStart = clockT;
-    if (s.blinkStart >= 0) {
-      const p = (clockT - s.blinkStart) / 0.15;
-      if (p >= 1) {
-        s.blinkStart = -1;
-        if (!s.blinkDouble && Math.random() < 0.3) {
-          s.blinkDouble = true;
-          s.blinkNext = clockT + 0.12;
-        } else {
-          s.blinkDouble = false;
-          s.blinkNext = clockT + 2.2 + Math.random() * 3.3;
-        }
-      } else {
-        blinkOpen = 1 - Math.sin(p * Math.PI) * 0.94;
-      }
-    }
+    const blinkOpen = 1 - s.blink.update(dt) * 0.94;
     const happyEyes = s.happy * awake;
     const closed = Math.max(sleep, happyEyes);
     const open = Math.max(0.001, blinkOpen * (1 - closed));

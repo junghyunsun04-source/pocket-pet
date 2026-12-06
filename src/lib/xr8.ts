@@ -47,7 +47,7 @@ export interface XR8Runtime {
   /** 엔진이 매 프레임(카메라 영상을 그린 직후) 호출 — 여기서 3D 를 렌더링 */
   onRender: ((reality: XR8Reality | null) => void) | null;
   /** 화면 좌표(0~1)에서 실제 공간의 점 찾기 */
-  hitTest: (x: number, y: number) => XR8HitResult[];
+  hitTest: (x: number, y: number, types?: XR8HitResult['type'][]) => XR8HitResult[];
   stop: () => void;
 }
 
@@ -160,9 +160,9 @@ export function startXR8(XR8: XR8Api, canvas: HTMLCanvasElement, cb: XR8Callback
 
   const runtime: XR8Runtime = {
     onRender: null,
-    hitTest: (x, y) => {
+    hitTest: (x, y, types = ['FEATURE_POINT', 'ESTIMATED_SURFACE', 'DETECTED_SURFACE']) => {
       try {
-        return (XR8.XrController.hitTest(x, y, ['FEATURE_POINT', 'ESTIMATED_SURFACE', 'DETECTED_SURFACE']) ??
+        return (XR8.XrController.hitTest(x, y, types) ??
           []) as XR8HitResult[];
       } catch {
         return [];

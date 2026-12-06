@@ -4,7 +4,8 @@ import { ContactShadows } from '@react-three/drei';
 import * as THREE from 'three';
 import type { PetActionType, PetCommand, PetProfile, PetStats, SceneMode } from '../types/pet';
 import { orientationState } from '../lib/orientation';
-import { REAL_WORLD_UNIT } from '../lib/realAR';
+import { AR_UNIT_FLOOR, arUnitForSurface } from '../lib/realAR';
+import { CellState, SampleBuffer, SurfaceMap, activeSurface, makeSamplePattern, type SampleKind } from '../lib/surfaceMap';
 import type { XR8HitResult, XR8Reality, XR8Runtime } from '../lib/xr8';
 import { PetActor } from './PetActor';
 import { PetEnvironment } from './PetEnvironment';
@@ -36,8 +37,8 @@ export interface ARSceneProps {
   stats?: PetStats;
   /** 값이 바뀔 때마다 실제 공간 AR 에서 펫을 다시 놓을 곳을 찾음 */
   xrReplaceSignal?: number;
-  /** 실제 공간 AR 에서 펫을 바닥/책상에 놓았는지 */
-  onXRPlacedChange?: (placed: boolean) => void;
+  /** 실제 공간 AR 에서 펫을 바닥/책상에 놓았는지 (onTable: 책상·테이블 위에 놓음) */
+  onXRPlacedChange?: (placed: boolean, onTable?: boolean) => void;
   /** 놓을 수 있는 실제 면(바닥·책상)을 찾았는지 — 안내 문구용 */
   onXRSurfaceFound?: (found: boolean) => void;
   /** 사용자가 처음 화면을 조작했을 때 (제스처 안내 숨기기 등) */
@@ -125,6 +126,87 @@ function ParallaxRig() {
  *  3) 원점의 +Z 축이 사용자 쪽을 보게 회전 → 펫이 나를 바라보며 등장
  * ===================================================================== */
 const RETICLE_RING = new THREE.RingGeometry(0.055, 0.075, 40).rotateX(-Math.PI / 2);
+
+/** 놓는 순간: 펫 크기 결정 + 공간 지도 만들기 (놓기 전에 모아 둔 점까지 반영) */
+function createSurfaceAtPlacement(
+  cameraHeight: number,
+  buffer: SampleBuffer,
+  toLocal: (x: number, y: number, z: number, out: THREE.Vector3) => THREE.Vector3,
+): number {
+  const unit = arUnitForSurface(cameraHeight);
+  const map = new SurfaceMap(unit * 1.05);
+  // 탭한 자리 주변은 방금 확인한 면 → 처음부터 다닐 수 있음
+  map.seed(Math.max(0.1, unit * 0.75));
+  const v = new THREE.Vector3();
+  for (const smp of buffer.all()) {
+    toLocal(smp.x, smp.y, smp.z, v);
+    map.add(v.x, v.y, v.z, smp.kind, smp.dist);
+  }
+  activeSurface.map = map;
+  activeSurface.vizUntil = performance.now() / 1000 + 7;
+  return unit;
+}
+
+/** 화면 곳곳에서 매 프레임 몇 개씩 hitTest 할 지점 */
+const SAMPLE_PATTERN = makeSamplePattern();
+
+/**
+ * 인식한 공간 표시: 다닐 수 있는 곳 = 흰 점, 막힌 곳(가구·벽·가장자리) = 산호색 점.
+ * 놓은 직후 몇 초, 그리고 펫을 손으로 옮기는 동안에만 은은하게 보였다 사라짐.
+ */
+const VIZ_MAX = 2600;
+const VIZ_FREE = new THREE.Color('#FFFFFF');
+const VIZ_BLOCKED = new THREE.Color('#FF7A6B');
+function SurfaceMapViz() {
+  const meshRef = useRef<THREE.InstancedMesh>(null);
+  const geo = useMemo(() => new THREE.CircleGeometry(0.0065, 8).rotateX(-Math.PI / 2), []);
+  const mat = useMemo(
+    () => new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, toneMapped: false }),
+    [],
+  );
+  const st = useRef({ version: -1, t: 0, m: new THREE.Matrix4() });
+
+  useEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    mesh.layers.set(FUR_LAYER); // 접지 그림자 계산에는 안 들어가게 (메인 카메라에만 보임)
+    mesh.setColorAt(0, VIZ_FREE);
+    mesh.count = 0;
+    return () => {
+      geo.dispose();
+      mat.dispose();
+    };
+  }, [geo, mat]);
+
+  useFrame((_, delta) => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    const dt = Math.max(0, Math.min(delta, 0.1));
+    const map = activeSurface.map;
+    const showing = Boolean(map) && performance.now() / 1000 < activeSurface.vizUntil;
+    mat.opacity = THREE.MathUtils.damp(mat.opacity, showing ? 0.6 : 0, showing ? 5 : 2.5, dt);
+    mesh.visible = mat.opacity > 0.01;
+    if (!map || !mesh.visible) return;
+    const s = st.current;
+    s.t += dt;
+    if (s.t < 0.25 || map.version === s.version) return;
+    s.t = 0;
+    s.version = map.version;
+    let n = 0;
+    map.forEachKnown(0, 0, 1.6, (x, z, state) => {
+      if (n >= VIZ_MAX) return;
+      s.m.makeTranslation(x, 0.003, z);
+      mesh.setMatrixAt(n, s.m);
+      mesh.setColorAt(n, state === CellState.Free ? VIZ_FREE : VIZ_BLOCKED);
+      n++;
+    });
+    mesh.count = n;
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  });
+
+  return <instancedMesh ref={meshRef} args={[geo, mat, VIZ_MAX]} frustumCulled={false} renderOrder={5} />;
+}
 const RETICLE_DOT = new THREE.CircleGeometry(0.012, 20).rotateX(-Math.PI / 2);
 
 function XRPlacementManager({
@@ -135,7 +217,7 @@ function XRPlacementManager({
 }: {
   session: XRSession;
   replaceSignal: number;
-  onPlacedChange: (placed: boolean) => void;
+  onPlacedChange: (placed: boolean, unit?: number) => void;
   onSurfaceFound?: (found: boolean) => void;
 }) {
   const gl = useThree((s) => s.gl);
@@ -143,6 +225,14 @@ function XRPlacementManager({
   const state = useRef({
     base: null as XRReferenceSpace | null,
     hitSource: null as XRHitTestSource | null,
+    /** 공간 지도용: 화면 여러 방향으로 쏘는 hit-test 광선들 */
+    sampleSources: [] as XRHitTestSource[],
+    sampleIndex: 0,
+    buffer: new SampleBuffer(),
+    /** 놓은 지점 기준 변환 (월드 → 지도 좌표) */
+    placeInv: new THREE.Matrix4(),
+    m: new THREE.Matrix4(),
+    v: new THREE.Vector3(),
     placed: false,
     wantPlace: false,
     found: false,
@@ -175,6 +265,30 @@ function XRPlacementManager({
       } catch {
         st.hitSource = null;
       }
+      // 공간 지도용 광선: 화면 가로 4 × 세로 4 방향 (바닥 + 가구·벽 특징점까지)
+      try {
+        const viewer = await session.requestReferenceSpace('viewer');
+        const sources: XRHitTestSource[] = [];
+        for (const y of [-0.75, -0.45, -0.18, 0.1]) {
+          for (const x of [-0.42, -0.14, 0.14, 0.42]) {
+            const ray = new XRRay({ x: 0, y: 0, z: 0, w: 1 }, { x, y, z: -1, w: 0 });
+            let src: XRHitTestSource | undefined;
+            try {
+              src = await session.requestHitTestSource?.({ space: viewer, offsetRay: ray, entityTypes: ['plane', 'point'] });
+            } catch {
+              src = await session.requestHitTestSource?.({ space: viewer, offsetRay: ray });
+            }
+            if (cancelled) {
+              src?.cancel();
+              break;
+            }
+            if (src) sources.push(src);
+          }
+        }
+        st.sampleSources = sources;
+      } catch {
+        st.sampleSources = [];
+      }
     };
     void setup();
 
@@ -195,10 +309,13 @@ function XRPlacementManager({
       session.removeEventListener('end', onEnd);
       try {
         st.hitSource?.cancel();
+        st.sampleSources.forEach((src) => src.cancel());
       } catch {
         /* 이미 종료됨 */
       }
       st.hitSource = null;
+      st.sampleSources = [];
+      activeSurface.map = null;
     };
   }, [gl, session]);
 
@@ -213,6 +330,7 @@ function XRPlacementManager({
     if (st.base) gl.xr.setReferenceSpace(st.base);
     st.placed = false;
     st.wantPlace = false;
+    activeSurface.map = null;
     callbacks.current.onPlacedChange(false);
   }, [gl, replaceSignal]);
 
@@ -224,6 +342,32 @@ function XRPlacementManager({
     const st = state.current;
     const reticle = reticleRef.current;
     if (!frame || !st.base || !st.hitSource || !reticle) return;
+
+    // 공간 지도 샘플링: 매 프레임 광선 5개씩 돌아가며 (월드 좌표로 모아 두고, 놓은 뒤엔 지도에도 바로 반영)
+    if (st.sampleSources.length) {
+      const viewer = frame.getViewerPose(st.base);
+      const cam = viewer?.transform.position;
+      for (let n = 0; n < 5; n++) {
+        const src = st.sampleSources[st.sampleIndex++ % st.sampleSources.length];
+        const res = frame.getHitTestResults(src);
+        if (!res.length || !cam) continue;
+        const pose = res[0].getPose(st.base);
+        if (!pose) continue;
+        const p = pose.transform.position;
+        const dist = Math.hypot(p.x - cam.x, p.y - cam.y, p.z - cam.z);
+        if (dist > 5) continue;
+        // 수평면의 위쪽을 보는 결과(바닥·책상·소파 방석)는 면, 나머지는 특징점으로 취급
+        const o = pose.transform.orientation;
+        const upY = 1 - 2 * (o.x * o.x + o.z * o.z);
+        const kind: SampleKind = upY > 0.9 ? 'plane' : 'point';
+        st.buffer.push({ x: p.x, y: p.y, z: p.z, kind, dist });
+        const map = activeSurface.map;
+        if (st.placed && map) {
+          st.v.set(p.x, p.y, p.z).applyMatrix4(st.placeInv);
+          map.add(st.v.x, st.v.y, st.v.z, kind, dist);
+        }
+      }
+    }
 
     if (st.placed) {
       reticle.visible = false;
@@ -265,7 +409,17 @@ function XRPlacementManager({
       gl.xr.setReferenceSpace(offset);
       st.placed = true;
       reticle.visible = false;
-      callbacks.current.onPlacedChange(true);
+      // 월드 → 지도(놓은 지점 기준) 변환
+      st.m.compose(
+        new THREE.Vector3(p.x, p.y, p.z),
+        new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw),
+        new THREE.Vector3(1, 1, 1),
+      );
+      st.placeInv.copy(st.m).invert();
+      const unit = createSurfaceAtPlacement(cam.y - p.y, st.buffer, (x, y, z, out) =>
+        out.set(x, y, z).applyMatrix4(st.placeInv),
+      );
+      callbacks.current.onPlacedChange(true, unit);
       try {
         navigator.vibrate?.(15);
       } catch {
@@ -303,7 +457,7 @@ function XR8Bridge({
 }: {
   runtime: XR8Runtime;
   replaceSignal: number;
-  onPlacedChange: (placed: boolean) => void;
+  onPlacedChange: (placed: boolean, unit?: number) => void;
   onSurfaceFound?: (found: boolean) => void;
 }) {
   const gl = useThree((s) => s.gl);
@@ -323,6 +477,9 @@ function XR8Bridge({
     q: new THREE.Quaternion(),
     one: new THREE.Vector3(1, 1, 1),
     hit: new THREE.Vector3(),
+    sampleIndex: 0,
+    buffer: new SampleBuffer(),
+    v: new THREE.Vector3(),
   });
   const callbacks = useRef({ onPlacedChange, onSurfaceFound });
   callbacks.current = { onPlacedChange, onSurfaceFound };
@@ -347,10 +504,42 @@ function XR8Bridge({
       return null;
     };
 
+    /** 공간 지도 샘플링: 화면 곳곳 4점씩 hitTest (특징점 + 인식된 면, 추정 면은 제외) */
+    const sampleSurface = (cam: { x: number; y: number; z: number }) => {
+      for (let n = 0; n < 4; n++) {
+        const [sx, sy] = SAMPLE_PATTERN[st.sampleIndex++ % SAMPLE_PATTERN.length];
+        const hits = runtime.hitTest(sx, sy, ['FEATURE_POINT', 'DETECTED_SURFACE']);
+        if (!hits.length) continue;
+        let best = hits.find((h) => h.type === 'DETECTED_SURFACE') ?? null;
+        let bestD = Infinity;
+        if (best) bestD = Math.hypot(best.position.x - cam.x, best.position.y - cam.y, best.position.z - cam.z);
+        for (const h of hits) {
+          if (h.type !== 'FEATURE_POINT') continue;
+          const d = Math.hypot(h.position.x - cam.x, h.position.y - cam.y, h.position.z - cam.z);
+          // 인식된 면보다 확실히 앞에 있는 특징점 = 그 앞을 가로막는 물체
+          if (d < bestD - 0.08) {
+            best = h;
+            bestD = d;
+          }
+        }
+        if (!best || bestD > 5) continue;
+        const kind: SampleKind = best.type === 'DETECTED_SURFACE' ? 'plane' : 'point';
+        const { x, y, z } = best.position;
+        st.buffer.push({ x, y, z, kind, dist: bestD });
+        const map = activeSurface.map;
+        if (st.placed && map) {
+          st.v.set(x, y, z).applyMatrix4(st.placeInv);
+          map.add(st.v.x, st.v.y, st.v.z, kind, bestD);
+        }
+      }
+    };
+
     const applyFrame = (reality: XR8Reality | null) => {
       if (!reality) return;
       const { position: p, rotation: r, intrinsics } = reality;
       st.camWorld.compose(st.p.set(p.x, p.y, p.z), st.q.set(r.x, r.y, r.z, r.w), st.one);
+      const trackingOk = reality.trackingStatus !== 'LIMITED' && reality.trackingReason !== 'INITIALIZING';
+      if (trackingOk) sampleSurface(p);
 
       const reticle = reticleRef.current;
       if (!st.placed) {
@@ -380,7 +569,10 @@ function XR8Bridge({
             st.placeInv.copy(st.m).invert();
             st.placed = true;
             if (reticle) reticle.visible = false;
-            callbacks.current.onPlacedChange(true);
+            const unit = createSurfaceAtPlacement(p.y - st.reticle.y, st.buffer, (x, y, z, out) =>
+              out.set(x, y, z).applyMatrix4(st.placeInv),
+            );
+            callbacks.current.onPlacedChange(true, unit);
             try {
               navigator.vibrate?.(15);
             } catch {
@@ -417,6 +609,7 @@ function XR8Bridge({
 
     return () => {
       runtime.onRender = null;
+      activeSurface.map = null;
       gl.domElement.removeEventListener('pointerup', onTap);
       camera.manual = false;
       setFrameloop('always');
@@ -434,6 +627,7 @@ function XR8Bridge({
     st.placed = false;
     st.wantPlace = false;
     st.placeInv.identity();
+    activeSurface.map = null;
     callbacks.current.onPlacedChange(false);
   }, [replaceSignal]);
 
@@ -473,17 +667,23 @@ export function ARScene({
   /** 실제 공간 AR 중인지 (WebXR 또는 8th Wall) */
   const inXR = Boolean(xrSession || xr8Runtime);
   const [xrPlaced, setXrPlaced] = useState(false);
+  /** 실제 공간에서의 펫 크기 (바닥/책상에 따라 놓는 순간 결정) */
+  const [xrUnit, setXrUnit] = useState(AR_UNIT_FLOOR);
 
   useEffect(() => {
-    if (!inXR) setXrPlaced(false);
+    if (!inXR) {
+      setXrPlaced(false);
+      activeSurface.map = null;
+    }
   }, [inXR]);
 
-  const handlePlaced = (placed: boolean) => {
+  const handlePlaced = (placed: boolean, placedUnit?: number) => {
+    if (placed && placedUnit) setXrUnit(placedUnit);
     setXrPlaced(placed);
-    onXRPlacedChange?.(placed);
+    onXRPlacedChange?.(placed, placed ? (placedUnit ?? AR_UNIT_FLOOR) < AR_UNIT_FLOOR : undefined);
   };
 
-  const unit = inXR ? REAL_WORLD_UNIT : 1;
+  const unit = inXR ? xrUnit : 1;
 
   return (
     <div className="absolute inset-0 touch-none" style={{ touchAction: 'none' }}>
@@ -520,7 +720,8 @@ export function ARScene({
 
         <PetActor
           // 일반 모드 ↔ 실제 공간 AR 전환 시 크기 단위가 달라지므로 새로 마운트
-          key={inXR ? 'xr' : 'screen'}
+          // (실제 공간에서는 놓는 면에 따라 크기가 정해지므로 크기별로도 새로 마운트)
+          key={inXR ? `xr-${xrUnit}` : 'screen'}
           profile={profile}
           resetSignal={resetSignal}
           command={command}
@@ -552,6 +753,8 @@ export function ARScene({
             color="#2B1D22"
           />
         )}
+
+        {inXR && xrPlaced && <SurfaceMapViz />}
 
         {xrSession ? (
           <XRPlacementManager

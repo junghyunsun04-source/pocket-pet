@@ -15,8 +15,20 @@ import { isLikelyMobile } from './xr8';
 
 export type RealARSupport = 'webxr' | 'xr8' | 'quicklook' | 'none';
 
-/** 실제 세계 기준 펫 크기: 1 단위 모델 → 0.32 m (시바·치즈냥 아기 크기) */
-export const REAL_WORLD_UNIT = 0.32;
+/** 실제 세계 기준 기본 펫 크기 (Quick Look 등): 1 단위 모델 → 0.22 m */
+export const REAL_WORLD_UNIT = 0.22;
+
+/**
+ * 실제 공간에 놓을 때의 펫 크기 (모델 1 단위 = 키 약 1 → 미터)
+ *  - 바닥: 키 약 22cm (강아지 새끼 정도)
+ *  - 책상·테이블·침대 위: 키 약 15cm (책상 위에 올려 둔 느낌)
+ * 카메라와 면 사이 높이로 바닥인지 책상인지 구분 (폰을 든 높이 ≈ 1.2~1.6m)
+ */
+export const AR_UNIT_FLOOR = 0.22;
+export const AR_UNIT_TABLE = 0.15;
+export function arUnitForSurface(cameraHeightAboveSurface: number): number {
+  return cameraHeightAboveSurface > 0.85 ? AR_UNIT_FLOOR : AR_UNIT_TABLE;
+}
 
 export function canQuickLook(): boolean {
   if (typeof document === 'undefined') return false;

@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import type { PetActionType, PetAnimDriver, PetCommand, PetProfile, PetStats, PetTransform } from '../types/pet';
 import { DEFAULT_PET_TRANSFORM, INITIAL_STATS, PET_MOVE_RADIUS, PET_SCALE_MAX, PET_SCALE_MIN, createAnimDriver } from '../types/pet';
 import { petRegistry } from '../lib/petRegistry';
+import { activeSurface } from '../lib/surfaceMap';
 import { clampToArea, usePetGestures, wrapAngle, type PetGestureHandlers } from '../hooks/usePetGestures';
 import { sound } from '../utils/sound';
 import { PetModel } from './PetModel';
@@ -120,8 +121,11 @@ export function PetActor({
   const scaleRange = useRef<[number, number]>([PET_SCALE_MIN * unit, PET_SCALE_MAX * unit]);
   /** 속도·충격량 배율 (작은 세계일수록 조금 느리게) */
   const k = Math.sqrt(unit);
-  /** 펫이 돌아다닐 수 있는 반경 (실제 공간 AR 에서는 약 0.67m) */
-  const moveRadius = useRef(PET_MOVE_RADIUS * unit);
+  /**
+   * 펫이 돌아다닐 수 있는 최대 반경.
+   * 실제 공간 AR 에서는 공간 지도(바닥·가구·가장자리 인식)가 실제 경계를 정하므로 넉넉하게 2.6m.
+   */
+  const moveRadius = useRef(unit < 1 ? 2.6 : PET_MOVE_RADIUS * unit);
   const R = moveRadius.current;
   const statsRef = useRef(stats);
   statsRef.current = stats;
@@ -218,6 +222,45 @@ export function PetActor({
     return out;
   };
 
+  /* ---------- 실제 공간 지도 (AR 전용) ---------- */
+  /** 지금 쓰는 공간 지도 — 일반 화면 모드에서는 null (기존 규칙대로) */
+  const navMap = () => (unit < 1 ? activeSurface.map : null);
+  /** 지도 검사에 쓰는 몸통 반지름 (미터) */
+  const bodyR = () => 0.16 * current.current.scale;
+  /** 그 자리에 설 수 있는지 (바닥 위 + 장애물·가장자리 아님) */
+  const canStand = (x: number, z: number) => {
+    const m = navMap();
+    return !m || m.isWalkable(x, z, bodyR());
+  };
+  /**
+   * (fx,fz) 에서 (x,z) 로 한 걸음 — 이동 반경 밖, 가구·벽, 책상 가장자리에 닿으면 그 직전에서 멈춤.
+   * 몸통뿐 아니라 코끝(진행 방향 앞)도 확인해서 얼굴이 소파에 파묻히지 않게 함.
+   */
+  const stepTo = (fx: number, fz: number, x: number, z: number): { x: number; z: number; blocked: boolean } => {
+    const a = clampToArea(x, z, R);
+    const m = navMap();
+    if (!m) return { x: a.x, z: a.z, blocked: false };
+    const r = bodyR();
+    const res = m.clampSegment(fx, fz, a.x, a.z, r);
+    const dx = a.x - fx;
+    const dz = a.z - fz;
+    const len = Math.hypot(dx, dz);
+    if (len > 1e-5 && m.isWalkable(fx, fz, r)) {
+      const reach = 0.42 * current.current.scale;
+      const nx = res.x + (dx / len) * reach;
+      const nz = res.z + (dz / len) * reach;
+      if (!m.isWalkable(nx, nz, r * 0.45)) return { x: fx, z: fz, blocked: true };
+    }
+    return res;
+  };
+  /** 지금 자리에서 장애물 없이 걸어갈 수 있는 지점인지 */
+  const reachable = (x: number, z: number) => {
+    const m = navMap();
+    if (!m) return true;
+    const c = current.current;
+    return m.pathClear(c.x, c.z, x, z, bodyR());
+  };
+
   /** 몸 기준 (x,z) 방향으로의 상대 각도 (고개 돌리기용) */
   const relativeYaw = (x: number, z: number) => {
     const c = current.current;
@@ -305,7 +348,15 @@ export function PetActor({
   });
   // species 는 펫이 바뀌면 AR 씬이 새로 마운트되므로 최초 값으로 충분
 
-  usePetGestures({ gl, camera, petRef, target, busyRef: lockRef, handlers, scaleRange, moveRadius });
+  // 드래그로 옮길 때도 실제 공간 지도 적용 (가구 속·책상 밖으로는 못 옮김)
+  const constrainRef = useRef<((fx: number, fz: number, x: number, z: number) => { x: number; z: number }) | null>(null);
+  constrainRef.current = unit < 1 ? (fx, fz, x, z) => {
+    const m = activeSurface.map;
+    if (!m) return { x, z };
+    activeSurface.vizUntil = performance.now() / 1000 + 1.5; // 옮기는 동안 다닐 수 있는 곳 표시
+    return m.clampSegment(fx, fz, x, z, bodyR());
+  } : null;
+  usePetGestures({ gl, camera, petRef, target, busyRef: lockRef, handlers, scaleRange, moveRadius, constrain: constrainRef });
 
   /* ---------- 외부(USDZ 내보내기 등)에서 펫 오브젝트를 참조할 수 있게 등록 ---------- */
   useEffect(() => {
@@ -358,7 +409,11 @@ export function PetActor({
     const toCam = tmp.v3.set(camera.position.x - c.x, 0, camera.position.z - c.z);
     if (toCam.lengthSq() < 1e-6) toCam.set(0, 0, 1);
     toCam.normalize();
-    const landed = clampToArea(c.x + toCam.x * 0.62 * c.scale, c.z + toCam.z * 0.62 * c.scale, R * 1.1);
+    let landed = clampToArea(c.x + toCam.x * 0.62 * c.scale, c.z + toCam.z * 0.62 * c.scale, R * 1.1);
+    if (!canStand(landed.x, landed.z) || !reachable(landed.x, landed.z)) {
+      // 앞이 가구·가장자리면, 다닐 수 있는 곳 중 펫 근처로
+      landed = pickSpot(0.7 * c.scale, 0.5) ?? { x: c.x, z: c.z };
+    }
     tr.land.set(landed.x, TREAT_REST_Y * unit, landed.z);
 
     // 포물선 초기 속도: land = start + v0*T + 0.5*g*T²
@@ -390,11 +445,20 @@ export function PetActor({
     // 화면 왼쪽/오른쪽 바깥에서 통통 튀며 굴러 들어와 펫 앞을 가로지르도록
     // (휴대폰 세로 화면에서도 놀이가 화면 밖으로 벗어나지 않게 화면 좌표 기준으로 위치 결정)
     const dir = Math.random() < 0.5 ? 1 : -1;
-    const start = groundFromScreen(dir * 1.15, -0.12, tmp.v1);
-    const destPoint = groundFromScreen(-dir * 0.4, -0.2, tmp.v2);
-    const dest = clampToArea(destPoint.x, destPoint.z, R);
-    toy.pos.set(start.x, r + 0.45 * unit, start.z);
-    toy.vel.set((dest.x - toy.pos.x) * 1.2, 1.4 * k, (dest.z - toy.pos.z) * 1.2);
+    if (navMap()) {
+      // 실제 공간: 화면 밖(가구 너머일 수도 있음)이 아니라, 펫 근처 다닐 수 있는 곳에 공을 톡 떨어뜨림
+      const c = current.current;
+      const drop = pickSpot(1.0 * c.scale, 0.45) ?? { x: c.x, z: c.z + 0.5 * c.scale };
+      const dest = pickSpot(1.2 * c.scale, 0.4) ?? { x: c.x, z: c.z };
+      toy.pos.set(drop.x, r + 0.4 * unit, drop.z);
+      toy.vel.set((dest.x - drop.x) * 0.8, 0.6 * k, (dest.z - drop.z) * 0.8);
+    } else {
+      const start = groundFromScreen(dir * 1.15, -0.12, tmp.v1);
+      const destPoint = groundFromScreen(-dir * 0.4, -0.2, tmp.v2);
+      const dest = clampToArea(destPoint.x, destPoint.z, R);
+      toy.pos.set(start.x, r + 0.45 * unit, start.z);
+      toy.vel.set((dest.x - toy.pos.x) * 1.2, 1.4 * k, (dest.z - toy.pos.z) * 1.2);
+    }
     toy.quat.identity();
     toy.active = true;
     toy.fading = false;
@@ -452,34 +516,72 @@ export function PetActor({
     return act;
   };
 
-  /** 화면 안(또는 AR 반경 안)의 가까운 지점 하나 고르기 */
-  const pickSpot = (maxDist: number) => {
+  /**
+   * 가까운 지점 하나 고르기
+   *  - 일반 모드: 화면 안(버튼에 가리지 않는 곳)
+   *  - 실제 공간 AR: 공간 지도에서 바닥이 확인됐고, 가는 길에 장애물이 없는 곳
+   *    (마땅한 곳이 없으면 null → 제자리 행동으로 대체)
+   */
+  function pickSpot(maxDist: number, minFrac = 0.35): { x: number; z: number } | null {
     const c = current.current;
+    const m = navMap();
+    if (m) {
+      for (let i = 0; i < 28; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = (minFrac + Math.random() * (1 - minFrac)) * maxDist;
+        const p = clampToArea(c.x + Math.sin(a) * r, c.z + Math.cos(a) * r, R);
+        if (m.pathClear(c.x, c.z, p.x, p.z, bodyR())) return p;
+      }
+      return null;
+    }
     for (let i = 0; i < 10; i++) {
       const a = Math.random() * Math.PI * 2;
-      const r = (0.35 + Math.random() * 0.65) * maxDist;
+      const r = (minFrac + Math.random() * (1 - minFrac)) * maxDist;
       const p = clampToArea(c.x + Math.sin(a) * r, c.z + Math.cos(a) * r, R);
       if (unit < 1) return p;
       tmp.ndc.set(p.x, 0, p.z).project(camera);
       if (Math.abs(tmp.ndc.x) < 0.6 && tmp.ndc.y > -0.4 && tmp.ndc.y < 0.12) return p;
     }
     return { x: c.x * 0.5, z: c.z * 0.5 };
-  };
+  }
 
   const startAuto = () => {
     const s = sim.current;
     const c = current.current;
-    const act = pickAutoAct();
+    let act = pickAutoAct();
+    // 실제 공간에서 우다다 돌 자리가 없으면(가구 사이 좁은 곳) 제자리 행동으로
+    if (act === 'zoomies' && navMap()) {
+      const r = 0.42 * c.scale;
+      let ok = true;
+      for (let i = 0; i < 10 && ok; i++) {
+        const a = (i / 10) * Math.PI * 2;
+        ok = canStand(c.x + Math.sin(a) * r, c.z - r + Math.cos(a) * r);
+      }
+      if (!ok) act = species === 'dog' ? 'chase' : 'bow';
+    }
     s.lastAuto = act;
     const base = { kind: 'auto' as const, act, t: 0, dur: 4, tx: c.x, tz: c.z, cx: c.x, cz: c.z, angle: 0, cue: 0, arrivedAt: -1 };
     switch (act) {
       case 'wander': {
         const p = pickSpot(1.1 * c.scale);
+        if (!p) {
+          // 갈 곳이 없으면 두리번
+          s.behavior = { ...base, act: 'look', dur: 3.2 };
+          s.lastAuto = 'look';
+          break;
+        }
         s.behavior = { ...base, dur: 7, tx: p.x, tz: p.z };
         break;
       }
       case 'sniff': {
-        const fwd = c.rotationY;
+        let fwd = c.rotationY;
+        // 앞이 막혀 있으면 열린 쪽으로 냄새 맡으러
+        for (let i = 0; i < 8; i++) {
+          const ax = c.x + Math.sin(fwd) * 0.25 * c.scale;
+          const az = c.z + Math.cos(fwd) * 0.25 * c.scale;
+          if (canStand(ax, az)) break;
+          fwd += Math.PI / 4;
+        }
         const p = clampToArea(c.x + Math.sin(fwd) * 0.25 * c.scale, c.z + Math.cos(fwd) * 0.25 * c.scale, R);
         s.behavior = { ...base, dur: 2.8, tx: p.x, tz: p.z };
         break;
@@ -627,7 +729,8 @@ export function PetActor({
           const facingErr = Math.abs(wrapAngle(Math.atan2(dx, dz) - c.rotationY));
           if (facingErr < 0.9) {
             const step = Math.min(speed * dt, dist);
-            const next = clampToArea(tg.x + (dx / dist) * step, tg.z + (dz / dist) * step, R);
+            const next = stepTo(tg.x, tg.z, tg.x + (dx / dist) * step, tg.z + (dz / dist) * step);
+            if (next.blocked) return true; // 가구·벽·가장자리 앞에서 멈춤
             if (!onScreen(next.x, next.z)) return true; // 화면 가장자리에 닿으면 거기서 멈춤
             tg.x = next.x;
             tg.z = next.z;
@@ -685,9 +788,9 @@ export function PetActor({
             ab.angle += dt * 3.3;
             const nx = ab.cx + Math.sin(ab.angle) * r;
             const nz = ab.cz + Math.cos(ab.angle) * r;
-            const next = clampToArea(nx, nz, R);
+            const next = stepTo(tg.x, tg.z, nx, nz);
             faceTowards(ab.cx + Math.sin(ab.angle + 0.35) * r, ab.cz + Math.cos(ab.angle + 0.35) * r);
-            if (onScreen(next.x, next.z)) {
+            if (!next.blocked && onScreen(next.x, next.z)) {
               tg.x = next.x;
               tg.z = next.z;
             }
@@ -879,12 +982,20 @@ export function PetActor({
           if (dist > reach + 0.02) {
             const speed = Math.max(1.3 * unit, 1.75 * c.scale);
             const step = Math.min(speed * dt, dist - reach);
-            const next = clampToArea(tg.x + (dx / dist) * step, tg.z + (dz / dist) * step, R);
+            const next = stepTo(tg.x, tg.z, tg.x + (dx / dist) * step, tg.z + (dz / dist) * step);
             tg.x = next.x;
             tg.z = next.z;
+            // 공이 가구 밑·가장자리 너머로 가서 못 가면, 잠깐 아쉬워하다 놀이 마무리
+            if (next.blocked) b.chaseTime += dt * 4;
           }
           const close = dist <= reach + 0.06;
-          if ((close && toySpeed < 1.6 * k && toy.pos.y < r + 0.15 * unit) || b.chaseTime > 7) {
+          if (b.chaseTime > 7 && !close) {
+            // 공이 닿을 수 없는 곳으로 가 버림 → 그래도 신나게 놀았으니 마무리
+            b.phase = 'celebrate';
+            b.t = 0;
+            d.run = 0;
+            sound.voice(species, 'happy');
+          } else if ((close && toySpeed < 1.6 * k && toy.pos.y < r + 0.15 * unit) || b.chaseTime > 7) {
             b.phase = 'boop';
             b.t = 0;
             b.booped = false;
@@ -974,6 +1085,25 @@ export function PetActor({
       if ((tmp.ndc.y < -0.34 && vf < 0) || (tmp.ndc.y > 0.14 && vf > 0)) {
         toy.vel.x -= 1.6 * vf * tmp.forward.x;
         toy.vel.z -= 1.6 * vf * tmp.forward.z;
+      }
+
+      // 실제 공간: 가구·벽·책상 가장자리에 닿으면 튕겨 나옴 (바닥 위에서만 굴러다님)
+      const surf = navMap();
+      if (surf && !surf.isWalkable(toy.pos.x, toy.pos.z, r)) {
+        const px = toy.pos.x - toy.vel.x * dt;
+        const pz = toy.pos.z - toy.vel.z * dt;
+        if (surf.isWalkable(px, toy.pos.z, r)) {
+          toy.pos.x = px;
+          toy.vel.x *= -0.55;
+        } else if (surf.isWalkable(toy.pos.x, pz, r)) {
+          toy.pos.z = pz;
+          toy.vel.z *= -0.55;
+        } else {
+          toy.pos.x = px;
+          toy.pos.z = pz;
+          toy.vel.x *= -0.55;
+          toy.vel.z *= -0.55;
+        }
       }
 
       // 이동 영역 바깥으로 나가면 벽에 튕기듯 반사

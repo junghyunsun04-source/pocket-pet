@@ -7,6 +7,7 @@ import { buildSculpt, createSkeleton } from '../../lib/sculpt/sculpt';
 import { DB, DOG_FACE, DOG_RECIPE } from '../../lib/sculpt/dogRecipe';
 import { FUR_LAYER, createFurShellMaterial } from '../../lib/sculpt/furMaterial';
 import { EarSpring, Spring1D, nextTwitchTime } from '../../lib/earSpring';
+import { BlinkTimer } from '../../lib/blink';
 
 /* =====================================================================
  * 고퀄리티 시바견 (조각 메시 + 스켈레톤 + 셸 털)
@@ -336,12 +337,11 @@ export function SculptedDog({ lifted, driver }: { lifted: boolean; driver?: PetA
     pitch: 0,
     gaitPhase: 0,
     pant: 0,
-    blinkNext: 1.5 + Math.random() * 2,
-    blinkStart: -1,
+    blink: new BlinkTimer(),
     twitchNext: 5,
     ears: DOG_FACE.ears.map((e) => new EarSpring(e.rot[0], e.rot[2])),
-    lidUpper: new Spring1D(-1.0, 260, 0.9),
-    lidLower: new Spring1D(0.32, 260, 0.9),
+    lidUpper: new Spring1D(-1.0, 170, 1.0),
+    lidLower: new Spring1D(0.32, 170, 1.0),
   });
 
   useFrame(({ clock }, delta) => {
@@ -459,17 +459,7 @@ export function SculptedDog({ lifted, driver }: { lifted: boolean; driver?: PetA
     rig.tongue.rotation.x = s.pant * 0.35;
 
     /* ---------- 눈꺼풀: 깜빡임 · 반달 눈 · 잠 ---------- */
-    let blink = 0;
-    if (s.blinkStart < 0 && now >= s.blinkNext) s.blinkStart = now;
-    if (s.blinkStart >= 0) {
-      const p = (now - s.blinkStart) / 0.16;
-      if (p >= 1) {
-        s.blinkStart = -1;
-        s.blinkNext = now + 2 + Math.random() * 4 + (Math.random() < 0.2 ? -1.7 : 0);
-      } else {
-        blink = Math.sin(p * Math.PI);
-      }
-    }
+    const blink = s.blink.update(dt);
     const happyEyes = s.happy * awake;
     const closed = Math.max(sleep, blink);
     // 위 눈꺼풀: -1.0(뜸) → 1.45(감음), 반달 눈이면 반쯤

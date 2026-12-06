@@ -83,6 +83,11 @@ interface Options {
   scaleRange?: MutableRefObject<[number, number]>;
   /** 이동 반경 (실제 공간 AR 에서는 미터 단위로 작아짐) */
   moveRadius?: MutableRefObject<number>;
+  /**
+   * 옮길 위치 보정 (실제 공간 AR: 가구·벽·가장자리 너머로는 못 옮기게)
+   * (현재 x,z, 원하는 x,z) → 실제로 갈 수 있는 x,z
+   */
+  constrain?: MutableRefObject<((fx: number, fz: number, x: number, z: number) => { x: number; z: number }) | null>;
 }
 
 /**
@@ -93,11 +98,17 @@ interface Options {
  *  - 두 손가락 핀치 / 휠         : 크기 0.5 ~ 2.0배
  *  - 두 손가락 비틀기 / 우클릭   : Y축 회전
  */
-export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, scaleRange, moveRadius }: Options): void {
+export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, scaleRange, moveRadius, constrain }: Options): void {
   useEffect(() => {
     const el = gl.domElement;
     const raycaster = new THREE.Raycaster();
     const ndc = new THREE.Vector2();
+    /** 드래그 목표 지점: 이동 반경 + (AR) 실제 공간 지도로 보정 */
+    const moveTarget = (x: number, z: number) => {
+      const a = clampToArea(x, z, moveRadius?.current ?? PET_MOVE_RADIUS);
+      const fn = constrain?.current;
+      return fn ? fn(target.current.x, target.current.z, a.x, a.z) : a;
+    };
     const ground = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
     const hit = new THREE.Vector3();
     const pointers = new Map<number, PointerInfo>();
@@ -252,7 +263,7 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, 
               if (now.type === 'drag') {
                 const ground = groundAt(p.x, p.y);
                 if (ground) {
-                  const next = clampToArea(ground.x + now.offsetX, ground.z + now.offsetZ, moveRadius?.current ?? PET_MOVE_RADIUS);
+                  const next = moveTarget(ground.x + now.offsetX, ground.z + now.offsetZ);
                   t.x = next.x;
                   t.z = next.z;
                 }
@@ -284,7 +295,7 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, 
         case 'drag': {
           const g = groundAt(p.x, p.y);
           if (!g) return;
-          const next = clampToArea(g.x + gesture.offsetX, g.z + gesture.offsetZ, moveRadius?.current ?? PET_MOVE_RADIUS);
+          const next = moveTarget(g.x + gesture.offsetX, g.z + gesture.offsetZ);
           t.x = next.x;
           t.z = next.z;
           break;
@@ -365,5 +376,5 @@ export function usePetGestures({ gl, camera, petRef, target, busyRef, handlers, 
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('contextmenu', onContextMenu);
     };
-  }, [gl, camera, petRef, target, busyRef, handlers, scaleRange, moveRadius]);
+  }, [gl, camera, petRef, target, busyRef, handlers, scaleRange, moveRadius, constrain]);
 }

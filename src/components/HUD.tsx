@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Aperture,
   Bone,
@@ -215,6 +215,18 @@ export function HUD({
     return () => el.removeEventListener('beforexrselect', block);
   }, []);
 
+  // 놓은 직후 8초 동안 "공간 익히기" 안내
+  const [showSpaceTip, setShowSpaceTip] = useState(false);
+  useEffect(() => {
+    if (!(xrActive && xrPlaced)) {
+      setShowSpaceTip(false);
+      return undefined;
+    }
+    setShowSpaceTip(true);
+    const id = window.setTimeout(() => setShowSpaceTip(false), 8000);
+    return () => window.clearTimeout(id);
+  }, [xrActive, xrPlaced]);
+
   const SpeciesIcon = profile.species === 'dog' ? Dog : Cat;
   const TreatIcon = profile.species === 'dog' ? Bone : Fish;
   const cameraOn = mode === 'camera';
@@ -318,6 +330,14 @@ export function HUD({
                   ? `${josa(profile.name, '이/가')} 그 자리에 나타나요`
                   : '무늬가 있는 바닥·책상일수록 더 잘 찾아요'}
             </span>
+          </div>
+        )}
+        {xrActive && xrPlaced && showSpaceTip && (
+          <div className={`pointer-events-none animate-fade-up rounded-[18px] px-4 py-2 text-center ${GLASS}`}>
+            <p className="text-[12px] font-extrabold text-pet-ink">폰을 천천히 둘러보면 공간을 더 넓게 익혀요</p>
+            <p className="mt-0.5 text-[10.5px] font-medium text-pet-ink/55">
+              흰 점 = 다닐 수 있는 곳 · 빨간 점 = 가구·벽·가장자리 (넘어가지 않아요)
+            </p>
           </div>
         )}
         {xrActive && xrPlaced && (
