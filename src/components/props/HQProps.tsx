@@ -220,6 +220,21 @@ export function FoodBowl({ color = '#F6C9D3', withFood = true }: { color?: strin
   );
 }
 
+/** 밥그릇 속 사료 (fill: 0 빈 그릇 ~ 1 가득) */
+export function KibblePile({ fill }: { fill: number }) {
+  const mat = useMemo(() => new THREE.MeshStandardMaterial({ color: '#9A5B2E', roughness: 0.7 }), []);
+  if (fill < 0.02) return null;
+  return (
+    <mesh
+      geometry={kibbleGeometry()}
+      material={mat}
+      castShadow
+      position={[0, -0.05 * (1 - fill), 0]}
+      scale={[0.75 + 0.25 * fill, 0.4 + 0.6 * fill, 0.75 + 0.25 * fill]}
+    />
+  );
+}
+
 export function WaterBowl() {
   const mats = useMemo(
     () => ({

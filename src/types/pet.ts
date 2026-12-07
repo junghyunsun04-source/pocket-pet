@@ -84,6 +84,35 @@ export interface PetAnimDriver {
   lie: number;
   /** 0 | 1 : 앞다리 쭉 + 엉덩이 들기 (강아지 플레이 바우 / 고양이 기지개) */
   bow: number;
+  /* ----- 진짜 강아지 같은 추가 동작 (0~1, 없으면 0) ----- */
+  /** 실제 이동 속도 (몸길이 단위/초) — 걸음 주기를 실제 이동에 맞춰 발 미끄러짐 제거 */
+  speed?: number;
+  /** 제자리에서 몸을 돌리는 속도 (rad/s) — 돌 때도 발을 딛게 */
+  turn?: number;
+  /** 앉기 */
+  sit?: number;
+  /** 뒷발로 서서 조르기 (앉은 상태에서 앞발 들기) */
+  beg?: number;
+  /** 고개 갸웃 (-1 ~ 1) */
+  tilt?: number;
+  /** 배 보이며 발라당 */
+  roll?: number;
+  /** 앞발 주기 / 손 흔들기 */
+  paw?: number;
+  /** 몸 털기 (물기 털듯 부르르) */
+  shake?: number;
+  /** 뒷발로 귀 긁기 */
+  scratch?: number;
+  /** 하품 */
+  yawn?: number;
+  /** 기지개 (앞→뒤) */
+  stretch?: number;
+  /** 바닥 킁킁 */
+  sniff?: number;
+  /** 입술 핥기 */
+  lick?: number;
+  /** 쓰다듬는 손 쪽으로 기대기 (-1 ~ 1, 방향) */
+  lean?: number;
 }
 
 export type PetAnimDriverRef = MutableRefObject<PetAnimDriver>;
@@ -145,7 +174,8 @@ export interface PersistedPetState {
 export type SleepReason = 'night' | 'tired' | null;
 
 /** 교감 액션 */
-export type PetActionType = 'feed' | 'play';
+/** feed: 밥/간식, play: 공놀이, call: 이름 불러 애교 보기 */
+export type PetActionType = 'feed' | 'play' | 'call';
 
 /** HUD → 3D 씬으로 내려보내는 명령 (id 가 바뀔 때마다 1회 실행) */
 export interface PetCommand {

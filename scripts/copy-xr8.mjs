@@ -29,3 +29,14 @@ for (const f of files) {
   cpSync(join(src, f), join(dest, f));
 }
 console.log(`[copy-xr8] 8th Wall 엔진 ${files.length}개 파일 복사 완료 → public/external/xr`);
+
+// MediaPipe 손 인식 WASM (손 가림·손 내밀기·손으로 쓰다듬기) → public/external/mediapipe
+const mpSrc = join(root, 'node_modules', '@mediapipe', 'tasks-vision', 'wasm');
+const mpDest = join(root, 'public', 'external', 'mediapipe');
+if (existsSync(mpSrc)) {
+  mkdirSync(mpDest, { recursive: true });
+  for (const f of ['vision_wasm_internal.js', 'vision_wasm_internal.wasm', 'vision_wasm_nosimd_internal.js', 'vision_wasm_nosimd_internal.wasm']) {
+    cpSync(join(mpSrc, f), join(mpDest, f));
+  }
+  console.log('[copy-xr8] MediaPipe 손 인식 WASM 복사 완료 → public/external/mediapipe');
+}

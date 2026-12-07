@@ -34,6 +34,8 @@ export class SurfaceMap {
   readonly size = SIZE;
   private free = new Float32Array(SIZE * SIZE);
   private block = new Float32Array(SIZE * SIZE);
+  /** 장애물 칸의 높이 (가림막용) */
+  private top = new Float32Array(SIZE * SIZE);
   /** 펫 키(미터) — 이보다 높은 점은 "머리 위"라 장애물로 치지 않음 */
   petHeight: number;
   /** 지도가 바뀔 때마다 증가 (시각화 갱신용) */
@@ -106,6 +108,12 @@ export class SurfaceMap {
       const w = (kind === 'plane' ? 2 : y > 0.08 ? 1 : 0.6) * trust;
       this.block[i] = Math.min(MAX_EVIDENCE, this.block[i] + w);
       this.free[i] = Math.max(0, this.free[i] - 0.5 * w);
+      this.top[i] = Math.max(this.top[i] * 0.995, y);
+    } else if (y > this.petHeight + 0.1 && y < 1.6) {
+      // 펫 키보다 높은 점: 길은 막지 않지만, 그 칸 아래쪽이 물체로 채워져 있을 수 있어 높이만 기록
+      // (식탁 상판처럼 아래가 비어 있는 경우도 있으므로 확실한 장애물 칸에만 가림막으로 사용)
+      if (this.block[i] > 0) this.top[i] = Math.max(this.top[i], Math.min(y, this.top[i] + 0.05));
+      return;
     } else if (y < -(DROP_TOL + (kind === 'point' ? 0.02 * camDist : 0))) {
       // 면보다 아래 = 가장자리 너머 (떨어짐)
       const w = (kind === 'plane' ? 2 : 0.8) * trust;
@@ -195,6 +203,20 @@ export class SurfaceMap {
       if (best) return best;
     }
     return null;
+  }
+
+  /** 가림막용: 확실한 장애물 칸과 그 높이 */
+  forEachObstacle(maxDist: number, fn: (x: number, z: number, top: number) => void) {
+    const n = Math.ceil(maxDist / CELL);
+    for (let iz = HALF - n; iz <= HALF + n; iz++) {
+      if (iz < 0 || iz >= SIZE) continue;
+      for (let ix = HALF - n; ix <= HALF + n; ix++) {
+        if (ix < 0 || ix >= SIZE) continue;
+        const i = iz * SIZE + ix;
+        if (this.block[i] < 3 || this.top[i] < 0.06 || this.stateAt(i) !== CellState.Blocked) continue;
+        fn((ix - HALF) * CELL, (iz - HALF) * CELL, this.top[i]);
+      }
+    }
   }
 
   /** 시각화용: 다닐 수 있는/막힌 칸 목록 (중심 주변 maxDist 안) */

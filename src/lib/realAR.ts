@@ -58,7 +58,12 @@ export function requestXRSession(domOverlayRoot: HTMLElement | null): Promise<XR
   if (!xr) return Promise.reject(new Error('WebXR not available'));
   const init: XRSessionInit = {
     requiredFeatures: ['hit-test'],
-    optionalFeatures: ['dom-overlay', 'local-floor', 'light-estimation', 'anchors'],
+    // depth-sensing: 실제 깊이로 손·가구 뒤에 펫이 자연스럽게 가려짐 (지원 기기)
+    optionalFeatures: ['dom-overlay', 'local-floor', 'light-estimation', 'anchors', 'depth-sensing'],
+  };
+  (init as XRSessionInit & { depthSensing?: unknown }).depthSensing = {
+    usagePreference: ['gpu-optimized', 'cpu-optimized'],
+    dataFormatPreference: ['luminance-alpha', 'float32'],
   };
   if (domOverlayRoot) {
     (init as XRSessionInit & { domOverlay?: { root: Element } }).domOverlay = { root: domOverlayRoot };

@@ -1,96 +1,96 @@
-import { Camera, Loader2, PawPrint, Smartphone, Sparkles, Sofa } from 'lucide-react';
+import { Hand, Loader2, Scan, Sprout } from 'lucide-react';
 import { josa } from '../lib/josa';
 
 interface StartScreenProps {
   /**
    * ⚠️ 이 콜백은 반드시 버튼 onClick 에서 "동기적으로" 호출되어야 합니다.
    * iOS 13+ 의 DeviceOrientationEvent.requestPermission() 은
-   * 사용자 제스처 핸들러 안에서만 권한 팝업을 띄울 수 있기 때문입니다.
+   * 사용자 제스처(클릭) 컨텍스트 안에서만 허용되기 때문입니다.
    */
   onStart: () => void;
   loading: boolean;
-  /** 이미 펫이 있으면 이름을 보여 줌 */
   petName?: string;
 }
 
+const ACCENT = '#F2703B';
+
 const FEATURES = [
-  { icon: Camera, text: '카메라로 우리 집 바닥에 펫 소환' },
-  { icon: Smartphone, text: '폰을 기울이면 입체적으로 반응' },
-  { icon: Sofa, text: '카메라가 없어도 파스텔 스튜디오에서 OK' },
+  { icon: Scan, title: '내 방 바닥 위에', desc: '실제 공간을 인식해 바닥과 책상 위를 걸어 다녀요' },
+  { icon: Hand, title: '손으로 교감', desc: '손을 내밀면 다가오고, 쓰다듬으면 좋아해요' },
+  { icon: Sprout, title: '매일 함께 자라요', desc: '밥·놀이·잠, 시간이 흐르는 진짜 일상' },
 ];
 
 export function StartScreen({ onStart, loading, petName }: StartScreenProps) {
   return (
-    <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-gradient-to-b from-[#FFF3F6] via-[#FFEFE6] to-[#F3ECFF]">
-      {/* 배경 장식 블롭 */}
-      <div className="pointer-events-none absolute -left-24 -top-24 h-72 w-72 rounded-full bg-pet-pink/40 blur-3xl" />
-      <div className="pointer-events-none absolute -right-20 top-1/3 h-64 w-64 rounded-full bg-pet-lavender/50 blur-3xl" />
-      <div className="pointer-events-none absolute -bottom-24 left-1/4 h-72 w-72 rounded-full bg-pet-mint/50 blur-3xl" />
-
-      <div className="relative mx-auto flex h-full w-full max-w-md flex-col px-7 pb-[max(28px,env(safe-area-inset-bottom))] pt-[max(48px,env(safe-area-inset-top))]">
-        <div className="flex flex-1 flex-col items-center justify-center text-center">
-          <div className="animate-floaty">
-            <div className="relative flex h-28 w-28 items-center justify-center rounded-[36px] bg-gradient-to-br from-pet-peach to-pet-coral shadow-glow">
-              <PawPrint className="h-14 w-14 text-white" strokeWidth={2.4} />
-              <Sparkles className="absolute -right-3 -top-3 h-8 w-8 text-[#FFC94D]" strokeWidth={2.2} />
-            </div>
+    <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-white">
+      <div className="relative mx-auto flex h-full w-full max-w-md flex-col px-6 pb-[max(24px,env(safe-area-inset-bottom))] pt-[max(40px,env(safe-area-inset-top))]">
+        {/* 히어로 */}
+        <div className="relative overflow-hidden rounded-[28px] bg-[#F7F1EC]">
+          <img
+            src={`${import.meta.env.BASE_URL}hero.jpg`}
+            alt=""
+            className="aspect-[4/3.4] w-full object-cover"
+            onError={(e) => {
+              (e.target as HTMLImageElement).style.visibility = 'hidden';
+            }}
+          />
+          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/35 to-transparent px-5 pb-4 pt-10">
+            <p className="text-[13px] font-medium text-white/85">Pocket Pet</p>
           </div>
+        </div>
 
-          <h1 className="mt-8 text-[40px] font-extrabold leading-none tracking-tight text-pet-ink">포켓 펫</h1>
-          <p className="mt-2 text-sm font-semibold uppercase tracking-[0.3em] text-pet-coral">Pocket Pet</p>
-          <p className="mt-5 text-[15px] leading-relaxed text-pet-ink/70">
+        <div className="mt-7">
+          <h1 className="text-[28px] font-bold leading-tight tracking-[-0.02em] text-[#191F28]">
             {petName ? (
               <>
-                <span className="font-bold text-pet-ink">{petName}</span>
-                {josa(petName, '이/가').slice(petName.length)} 기다리고 있어요!
+                {josa(petName, '이/가')}
                 <br />
-                카메라를 켜고 다시 만나 볼까요?
+                기다리고 있어요
               </>
             ) : (
               <>
-                설치 없이 바로 만나는
+                내 방에 사는
                 <br />
-                나만의 3D AR 강아지 · 고양이
+                작은 강아지 한 마리
               </>
             )}
-          </p>
-
-          <ul className="mt-8 w-full space-y-2.5">
-            {FEATURES.map(({ icon: Icon, text }, i) => (
-              <li
-                key={text}
-                className="flex animate-fade-up items-center gap-3 rounded-2xl bg-white/70 px-4 py-3 text-left text-sm font-medium text-pet-ink/80 shadow-sm backdrop-blur"
-                style={{ animationDelay: `${0.1 + i * 0.08}s` }}
-              >
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-pet-peach/60">
-                  <Icon className="h-4 w-4 text-pet-coral" strokeWidth={2.4} />
-                </span>
-                {text}
-              </li>
-            ))}
-          </ul>
+          </h1>
+          <p className="mt-2 text-[15px] leading-relaxed text-[#6B7684]">설치 없이, 카메라만 켜면 바로 만날 수 있어요.</p>
         </div>
+
+        <ul className="mt-6 flex-1 space-y-4">
+          {FEATURES.map(({ icon: Icon, title, desc }) => (
+            <li key={title} className="flex items-start gap-3.5">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#F2F4F6]">
+                <Icon className="h-5 w-5 text-[#191F28]" strokeWidth={2} />
+              </span>
+              <span className="min-w-0 pt-0.5">
+                <span className="block text-[15px] font-semibold text-[#191F28]">{title}</span>
+                <span className="block text-[13px] leading-snug text-[#8B95A1]">{desc}</span>
+              </span>
+            </li>
+          ))}
+        </ul>
 
         <button
           type="button"
           onClick={onStart}
           disabled={loading}
-          className="mt-6 flex h-16 w-full items-center justify-center gap-2 rounded-[22px] bg-gradient-to-r from-pet-coral to-[#FF7AA2] text-[17px] font-bold text-white shadow-glow transition active:scale-[0.97] disabled:opacity-80"
+          aria-label="AR 카메라 시작하기"
+          className="mt-6 flex h-14 w-full items-center justify-center gap-2 rounded-2xl text-[17px] font-semibold text-white transition active:scale-[0.98] disabled:opacity-80"
+          style={{ background: ACCENT }}
         >
           {loading ? (
             <>
               <Loader2 className="h-5 w-5 animate-spin" />
-              카메라 준비 중…
+              카메라 준비 중
             </>
           ) : (
-            <>
-              <Camera className="h-5 w-5" strokeWidth={2.4} />
-              AR 카메라 시작하기
-            </>
+            '시작하기'
           )}
         </button>
-        <p className="mt-3 text-center text-[11.5px] leading-relaxed text-pet-ink/45">
-          카메라 · 동작(자이로) 권한을 요청해요. 거부해도 스튜디오 모드로 즐길 수 있어요.
+        <p className="mt-3 text-center text-[12px] leading-relaxed text-[#8B95A1]">
+          카메라와 동작 센서 권한을 요청해요. 허용하지 않아도 3D 방에서 즐길 수 있어요.
         </p>
       </div>
     </div>

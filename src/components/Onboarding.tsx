@@ -217,7 +217,7 @@ function HoldButton({
         onPointerLeave={stop}
         onPointerCancel={stop}
         onContextMenu={(e) => e.preventDefault()}
-        className="relative flex h-[76px] w-[76px] touch-none select-none items-center justify-center rounded-full bg-white/90 shadow-glow ring-1 ring-pet-coral/20 transition active:scale-95 disabled:opacity-40"
+        className="relative flex h-[76px] w-[76px] touch-none select-none items-center justify-center rounded-full bg-white/90 ring-1 ring-pet-coral/20 transition active:scale-95 disabled:opacity-40"
         style={{ touchAction: 'none', WebkitUserSelect: 'none' }}
         aria-label={label}
       >
@@ -485,7 +485,7 @@ export function Onboarding({ onComplete, initialSpecies = 'dog' }: OnboardingPro
   /* ---------- 환영 ---------- */
   if (step === 'welcome') {
     return (
-      <div className="absolute inset-0 z-30 flex flex-col items-center justify-center overflow-hidden bg-gradient-to-b from-[#FFF4EA] via-[#FFE9E4] to-[#F6E6FF] px-8 text-center">
+      <div className="absolute inset-0 z-30 flex flex-col items-center justify-center overflow-hidden bg-[#FBF7F4] px-8 text-center">
         <AdoptionStyles />
         <HeartBurst burstKey={burst} />
         <div className="relative" style={{ animation: 'adopt-line 0.9s ease-out both' }}>
@@ -505,7 +505,7 @@ export function Onboarding({ onComplete, initialSpecies = 'dog' }: OnboardingPro
         <button
           type="button"
           onClick={finish}
-          className="relative mt-10 flex h-14 w-full max-w-xs items-center justify-center gap-2 rounded-[20px] bg-gradient-to-r from-pet-coral to-[#FF7AA2] text-[17px] font-bold text-white shadow-glow transition active:scale-[0.97]"
+          className="relative mt-10 flex h-14 w-full max-w-xs items-center justify-center gap-2 rounded-[20px] bg-[#F2703B] text-[17px] font-bold text-white transition active:scale-[0.97]"
           style={{ animation: 'adopt-line 0.9s ease-out 0.5s both' }}
         >
           <Heart className="h-5 w-5" fill="currentColor" />
@@ -517,7 +517,7 @@ export function Onboarding({ onComplete, initialSpecies = 'dog' }: OnboardingPro
 
   /* ---------- 첫 만남 · 이름 · 서약 (3D 장면 공유) ---------- */
   return (
-    <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-gradient-to-b from-[#FFF3E8] via-[#FCE9E1] to-[#F3E3F6]">
+    <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-[#FBF7F4]">
       <AdoptionStyles />
       <HeartBurst burstKey={burst} />
 
@@ -555,7 +555,7 @@ export function Onboarding({ onComplete, initialSpecies = 'dog' }: OnboardingPro
       {/* 아래: 단계별 카드 */}
       <div className="relative z-10 mx-auto w-full max-w-md px-5 pb-[max(18px,env(safe-area-inset-bottom))]">
         {step === 'meet' && (
-          <div key="meet" className="animate-fade-up rounded-[28px] bg-white/75 p-5 shadow-soft ring-1 ring-white/80 backdrop-blur-xl">
+          <div key="meet" className="animate-fade-up rounded-[24px] bg-white p-5 shadow-[0_2px_16px_rgba(0,0,0,0.06)] ring-1 ring-black/[0.04]">
             {!bonded && (
               <div className="mb-4 grid grid-cols-2 gap-2 rounded-2xl bg-pet-ink/[0.04] p-1" role="radiogroup" aria-label="펫 종류">
                 {(['dog', 'cat'] as const).map((v) => (
@@ -569,7 +569,7 @@ export function Onboarding({ onComplete, initialSpecies = 'dog' }: OnboardingPro
                       species === v ? 'bg-white text-pet-ink shadow-sm' : 'text-pet-ink/45'
                     }`}
                   >
-                    {v === 'dog' ? '🐕 꼬리 살랑 시바' : '🐈 도도한 치즈냥'}
+                    {v === 'dog' ? '강아지 · 시바' : '고양이 · 치즈냥'}
                   </button>
                 ))}
               </div>
@@ -599,7 +599,7 @@ export function Onboarding({ onComplete, initialSpecies = 'dog' }: OnboardingPro
                   sound.tap();
                   setStep('name');
                 }}
-                className="flex h-14 w-full items-center justify-center gap-2 rounded-[20px] bg-gradient-to-r from-pet-coral to-[#FF7AA2] text-[17px] font-bold text-white shadow-glow transition active:scale-[0.97]"
+                className="flex h-14 w-full items-center justify-center gap-2 rounded-[20px] bg-[#F2703B] text-[17px] font-bold text-white transition active:scale-[0.97]"
               >
                 <Heart className="h-5 w-5" fill="currentColor" />이 아이와 가족이 될래요
               </button>
@@ -608,7 +608,7 @@ export function Onboarding({ onComplete, initialSpecies = 'dog' }: OnboardingPro
         )}
 
         {step === 'name' && (
-          <form key="name" onSubmit={submitName} className="animate-fade-up rounded-[28px] bg-white/75 p-5 shadow-soft ring-1 ring-white/80 backdrop-blur-xl">
+          <form key="name" onSubmit={submitName} className="animate-fade-up rounded-[24px] bg-white p-5 shadow-[0_2px_16px_rgba(0,0,0,0.06)] ring-1 ring-black/[0.04]">
             <p className="mb-3 text-[13px] leading-relaxed text-pet-ink/60">
               매일 불러 줄 이름이에요. 이름을 부르면 이 아이가 알아들어요.
             </p>
@@ -651,7 +651,7 @@ export function Onboarding({ onComplete, initialSpecies = 'dog' }: OnboardingPro
             <button
               type="submit"
               disabled={!canName || named}
-              className="mt-4 flex h-14 w-full items-center justify-center gap-2 rounded-[20px] bg-gradient-to-r from-pet-coral to-[#FF7AA2] text-[17px] font-bold text-white shadow-glow transition active:scale-[0.97] disabled:from-pet-ink/20 disabled:to-pet-ink/20 disabled:shadow-none"
+              className="mt-4 flex h-14 w-full items-center justify-center gap-2 rounded-[20px] bg-[#F2703B] text-[17px] font-bold text-white transition active:scale-[0.97] disabled:bg-[#D1D6DB]"
             >
               {canName ? `“${trimmed}” 하고 불러 보기` : '이름을 지어 주세요'}
             </button>

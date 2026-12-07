@@ -6,6 +6,8 @@ import type { PetActionType, PetCommand, PetProfile, PetStats, SceneMode } from 
 import { orientationState } from '../lib/orientation';
 import { AR_UNIT_FLOOR, arUnitForSurface } from '../lib/realAR';
 import { RealLightRig } from './RealLightRig';
+import { ARFurniture, HandBridge, HandOccluder, SceneOccluders } from './ARExtras';
+import { resetArProps } from '../lib/arProps';
 import { captureBridge, fulfillEngineCapture } from '../lib/photoCapture';
 import { applyXRLightEstimate, sampleDrawable } from '../lib/realLight';
 
@@ -54,6 +56,8 @@ export interface ARSceneProps {
   onXRPlacedChange?: (placed: boolean, onTable?: boolean) => void;
   /** 놓을 수 있는 실제 면(바닥·책상)을 찾았는지 — 안내 문구용 */
   onXRSurfaceFound?: (found: boolean) => void;
+  /** 손 인식 (손 가림·손 내밀기·손으로 쓰다듬기) */
+  handsEnabled?: boolean;
   /** 사용자가 처음 화면을 조작했을 때 (제스처 안내 숨기기 등) */
   onInteract?: () => void;
   onPetStroke?: (firstInGesture: boolean) => void;
@@ -541,6 +545,17 @@ function XR8Bridge({
     q: new THREE.Quaternion(),
     one: new THREE.Vector3(1, 1, 1),
     hit: new THREE.Vector3(),
+    ray: new THREE.Vector3(),
+    up: new THREE.Vector3(0, 1, 0),
+    startedAt: 0,
+    trackStart: 0,
+    lastRealHit: 0,
+    initializing: true,
+    provisionalHit: false,
+    provisional: false,
+    originY: 0,
+    yaw: 0,
+    settle: 0,
     sampleIndex: 0,
     buffer: new SampleBuffer(),
     v: new THREE.Vector3(),
@@ -606,9 +621,28 @@ function XR8Bridge({
       if (trackingOk) sampleSurface(p);
 
       const reticle = reticleRef.current;
+      const nowS = performance.now() / 1000;
+      if (!st.startedAt) st.startedAt = nowS;
+      // 공간 인식 초기화(스케일 추정)만 끝나면 바로 조준 가능 — LIMITED 여도 추정 면은 사용
+      const initializing = reality.trackingReason === 'INITIALIZING';
       if (!st.placed) {
-        const tracking = reality.trackingStatus !== 'LIMITED' && reality.trackingReason !== 'INITIALIZING';
-        const hit = tracking ? pickHit(p.y) : null;
+        let hit = !initializing ? pickHit(p.y) : null;
+        if (hit) {
+          st.lastRealHit = nowS;
+          st.provisionalHit = false;
+        } else if (!initializing && nowS - Math.max(st.lastRealHit, st.trackStart || (st.trackStart = nowS)) > 0.8) {
+          // 아직 면을 못 찾았으면: 폰 높이(서서 바닥을 볼 때 약 1.3m)를 가정한 임시 바닥에 바로 조준
+          // → 놓은 뒤 실제 면이 잡히면 높이를 부드럽게 맞춤
+          st.ray.set(0, -0.12, 0.5).unproject(camera).sub(camera.position).normalize();
+          if (st.ray.y < -0.12) {
+            const tt = -1.3 / st.ray.y;
+            if (tt < 4.5) {
+              hit = st.hit.copy(camera.position).addScaledVector(st.ray, tt);
+              st.provisionalHit = true;
+            }
+          }
+        }
+        if (initializing) st.trackStart = 0;
         const found = Boolean(hit);
         if (found !== st.found) {
           st.found = found;
@@ -632,6 +666,10 @@ function XR8Bridge({
             st.m.compose(st.reticle, new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw), st.one);
             st.placeInv.copy(st.m).invert();
             st.placed = true;
+            st.provisional = st.provisionalHit;
+            st.originY = st.reticle.y;
+            st.yaw = yaw;
+            st.settle = 0;
             if (reticle) reticle.visible = false;
             const unit = createSurfaceAtPlacement(p.y - st.reticle.y, st.buffer, (x, y, z, out) =>
               out.set(x, y, z).applyMatrix4(st.placeInv),
@@ -646,6 +684,27 @@ function XR8Bridge({
         }
       } else if (reticle) {
         reticle.visible = false;
+      }
+
+      // 임시 바닥에 놓았다면: 놓은 자리에서 실제 면이 잡히는 대로 높이를 부드럽게 맞춤
+      if (st.placed && st.provisional && !initializing) {
+        st.v.set(st.reticle.x, st.originY, st.reticle.z).project(camera);
+        if (Math.abs(st.v.x) < 0.95 && Math.abs(st.v.y) < 0.95) {
+          const hits = runtime.hitTest((st.v.x + 1) / 2, (1 - st.v.y) / 2, ['DETECTED_SURFACE', 'FEATURE_POINT', 'ESTIMATED_SURFACE']);
+          const h = hits.find((r) => r.position.y < p.y - 0.15 && Math.abs(r.position.y - st.originY) < 0.9);
+          if (h) {
+            const prev = st.originY;
+            st.originY += (h.position.y - st.originY) * 0.12;
+            st.m.compose(
+              st.p.set(st.reticle.x, st.originY, st.reticle.z),
+              st.q.setFromAxisAngle(st.up, st.yaw),
+              st.one,
+            );
+            st.placeInv.copy(st.m).invert();
+            st.settle = Math.abs(st.originY - prev) < 0.002 ? st.settle + 1 : 0;
+            if (st.settle > 45) st.provisional = false; // 충분히 안정되면 보정 끝
+          }
+        }
       }
 
       // 씬 좌표 = (배치 지점 기준) 역변환 × 실제 카메라 포즈
@@ -756,6 +815,7 @@ export function ARScene({
   xrReplaceSignal = 0,
   onXRPlacedChange,
   onXRSurfaceFound,
+  handsEnabled = true,
   onInteract,
   onPetStroke,
   onWakeByTouch,
@@ -772,10 +832,12 @@ export function ARScene({
     if (!inXR) {
       setXrPlaced(false);
       activeSurface.map = null;
+      resetArProps();
     }
   }, [inXR]);
 
   const handlePlaced = (placed: boolean, placedUnit?: number) => {
+    if (!placed) resetArProps();
     if (placed && placedUnit) setXrUnit(placedUnit);
     setXrPlaced(placed);
     onXRPlacedChange?.(placed, placed ? (placedUnit ?? AR_UNIT_FLOOR) < AR_UNIT_FLOOR : undefined);
@@ -872,6 +934,18 @@ export function ARScene({
         {inXR && xrPlaced && <SurfaceMapViz />}
 
         <CaptureBridge webxr={Boolean(xrSession)} />
+
+        {/* 실제 공간: 방석·밥그릇, 가구 가림막 */}
+        {inXR && xrPlaced && <ARFurniture unit={unit} />}
+        {Boolean(xr8Runtime) && xrPlaced && <SceneOccluders />}
+
+        {/* 손 인식: 카메라 영상을 읽을 수 있는 모드에서만 (일반 카메라 · 아이폰 실제 공간) */}
+        {handsEnabled && !xrSession && (mode === 'camera' || Boolean(xr8Runtime)) && (!inXR || xrPlaced) && (
+          <>
+            <HandBridge enabled metric={Boolean(xr8Runtime)} xr8={Boolean(xr8Runtime)} />
+            <HandOccluder />
+          </>
+        )}
 
         <PerformanceMonitor
           flipflops={4}

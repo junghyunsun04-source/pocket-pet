@@ -5,6 +5,8 @@ import type { PetActionType, PetAnimDriver, PetCommand, PetProfile, PetStats, Pe
 import { DEFAULT_PET_TRANSFORM, INITIAL_STATS, PET_MOVE_RADIUS, PET_SCALE_MAX, PET_SCALE_MIN, createAnimDriver } from '../types/pet';
 import { petRegistry } from '../lib/petRegistry';
 import { activeSurface } from '../lib/surfaceMap';
+import { arProps, blockedByProps, bowlRadius } from '../lib/arProps';
+import { handState } from '../lib/handState';
 import { clampToArea, usePetGestures, wrapAngle, type PetGestureHandlers } from '../hooks/usePetGestures';
 import { sound } from '../utils/sound';
 import { PetModel } from './PetModel';
@@ -76,10 +78,44 @@ type Behavior =
       angle: number;
       cue: number;
       arrivedAt: number;
+      /** 동작 변형 (애교 종류 등) */
+      variant: number;
+      /** 명령으로 시작했는지 (끝나면 바쁨 해제·완료 알림) */
+      fromCommand: boolean;
     };
 
 /** 혼자 하는 행동들 */
-type AutoAct = 'wander' | 'sniff' | 'lie' | 'look' | 'chase' | 'zoomies' | 'come' | 'bow';
+type AutoAct =
+  | 'wander'
+  | 'sniff'
+  | 'lie'
+  | 'look'
+  | 'chase'
+  | 'zoomies'
+  | 'come'
+  | 'bow'
+  // 진짜 강아지 같은 부가 동작
+  | 'sit'
+  | 'tilt'
+  | 'scratch'
+  | 'shake'
+  | 'yawn'
+  | 'stretch'
+  | 'roll'
+  | 'spin'
+  // 사용자를 향한 애교 (부르기 · 가까이 들여다보기)
+  | 'aegyo'
+  // 실제 공간: 방석에서 쉬기 · 밥그릇 · 손 쪽으로 오기 · 처음 등장
+  | 'nap'
+  | 'bowl'
+  | 'toHand'
+  | 'enter';
+
+/** 사용자 반응(애교·손)으로 끊어도 되는 한가한 행동 */
+const INTERRUPTIBLE = new Set<AutoAct>(['wander', 'sniff', 'look', 'sit', 'lie', 'tilt', 'scratch', 'yawn', 'stretch', 'come', 'nap']);
+
+/** 매 동작마다 0 으로 돌려놓는 추가 포즈 값 */
+const EXTRA_POSE_KEYS = ['sit', 'beg', 'tilt', 'roll', 'paw', 'shake', 'scratch', 'yawn', 'stretch', 'sniff', 'lick', 'lean'] as const;
 
 const now = () => performance.now() / 1000;
 const easeInOut = (x: number) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
@@ -104,6 +140,8 @@ export function PetActor({
 
   /* ---------- refs ---------- */
   const petRef = useRef<THREE.Group>(null);
+  /** 점검용 고정 포즈 */
+  const debugPose = useRef<Record<string, number> | null>(null);
   /** 그림자 드리우기 설정을 다시 훑을 때까지 남은 프레임 */
   const shadowScan = useRef(0);
   const treatRef = useRef<THREE.Group>(null);
@@ -113,7 +151,7 @@ export function PetActor({
 
   const defaultTransform = (): PetTransform => ({ ...DEFAULT_PET_TRANSFORM, scale: unit });
   const target = useRef<PetTransform>(defaultTransform());
-  const current = useRef<PetTransform & { lift: number; hop: number }>({ ...defaultTransform(), lift: 0, hop: 0 });
+  const current = useRef<PetTransform & { lift: number; hop: number; floorY: number }>({ ...defaultTransform(), lift: 0, hop: 0, floorY: 0 });
   const busyRef = useRef(false);
   /** 제스처 잠금 = 연출 중이거나 숨김 상태 */
   const lockRef = useRef(false);
@@ -149,6 +187,20 @@ export function PetActor({
     purring: false,
     zTimer: 0.4,
     autoNext: now() + 3.5,
+    /** 가까이 들여다볼 때 애교 다음 가능 시각 */
+    aegyoNext: now() + 12,
+    /** 손 내밀기에 반응할 다음 가능 시각 */
+    handNext: 0,
+    /** 손으로 쓰다듬기 */
+    handStrokeAt: 0,
+    handStrokeLast: 0,
+    /** 실제 이동 속도 계산용 */
+    prevX: 0,
+    prevZ: 0,
+    prevRot: 0,
+    prevHidden: true,
+    /** 카메라가 가까이서 들여다본 시간 */
+    lookCloseFor: 0,
     lastTouch: 0,
     lastAuto: '' as AutoAct | '',
     treat: {
@@ -177,6 +229,8 @@ export function PetActor({
       v1: new THREE.Vector3(),
       v2: new THREE.Vector3(),
       v3: new THREE.Vector3(),
+      v4: new THREE.Vector3(),
+      v5: new THREE.Vector3(),
       ndc: new THREE.Vector3(),
       right: new THREE.Vector3(),
       forward: new THREE.Vector3(),
@@ -232,6 +286,7 @@ export function PetActor({
   /** 그 자리에 설 수 있는지 (바닥 위 + 장애물·가장자리 아님) */
   const canStand = (x: number, z: number) => {
     const m = navMap();
+    if (m && blockedByProps(x, z, bodyR())) return false;
     return !m || m.isWalkable(x, z, bodyR());
   };
   /**
@@ -244,6 +299,8 @@ export function PetActor({
     if (!m) return { x: a.x, z: a.z, blocked: false };
     const r = bodyR();
     const res = m.clampSegment(fx, fz, a.x, a.z, r);
+    // 밥그릇은 밟고 지나가지 않음 (그릇 앞에서 멈춤)
+    if (!blockedByProps(fx, fz, r) && blockedByProps(res.x, res.z, r)) return { x: fx, z: fz, blocked: true };
     const dx = a.x - fx;
     const dz = a.z - fz;
     const len = Math.hypot(dx, dz);
@@ -271,6 +328,13 @@ export function PetActor({
 
   const finishBehavior = () => {
     const d = driver.current;
+    const prev = sim.current.behavior;
+    if (prev.kind === 'auto' && prev.fromCommand) {
+      callbacks.current.onActionComplete?.(prev.act === 'bowl' ? 'feed' : 'call');
+    }
+    EXTRA_POSE_KEYS.forEach((k) => {
+      d[k] = 0;
+    });
     d.run = 0;
     d.chew = 0;
     d.lookPitch = 0;
@@ -477,32 +541,53 @@ export function PetActor({
     const st = statsRef.current;
     const w: [AutoAct, number][] = [];
     const add = (a: AutoAct, n: number) => w.push([a, n]);
+    const ar = unit < 1;
+    const hasBed = ar && Boolean(arProps.bed);
+    const hasBowl = ar && Boolean(arProps.bowl);
     if (st.energy < 35) {
-      add('lie', 50);
-      add('sniff', 15);
-      add('look', 20);
-      add('wander', 10);
-    } else if (st.hunger < 30) {
-      add('come', 40);
-      add('sniff', 30);
-      add('look', 15);
-      add('wander', 15);
-    } else if (st.happiness > 80 && st.energy > 50) {
-      add('zoomies', 12);
-      add(species === 'dog' ? 'chase' : 'bow', 14);
-      add('bow', 12);
-      add('wander', 25);
-      add('sniff', 15);
+      add(hasBed ? 'nap' : 'lie', hasBed ? 55 : 45);
+      add('yawn', 16);
+      add('stretch', 8);
+      add('sniff', 10);
       add('look', 12);
-      add('come', 10);
-    } else {
-      add('wander', 35);
-      add('sniff', 20);
-      add('look', 20);
+      add('sit', 10);
+    } else if (st.hunger < 30) {
+      add(hasBowl ? 'bowl' : 'come', 40);
+      add('sniff', 22);
+      add('look', 10);
+      add('sit', 10);
+      add('wander', 12);
+      add('aegyo', 8);
+    } else if (st.happiness > 80 && st.energy > 50) {
+      add('zoomies', 10);
+      add(species === 'dog' ? 'chase' : 'bow', 10);
       add('bow', 8);
-      add('lie', 10);
-      add('come', 7);
-      if (species === 'dog') add('chase', 5);
+      add('wander', 20);
+      add('sniff', 12);
+      add('look', 8);
+      add('come', 8);
+      add('aegyo', 12);
+      add('roll', 7);
+      add('spin', 6);
+      add('shake', 5);
+      add('tilt', 6);
+    } else {
+      add('wander', 28);
+      add('sniff', 18);
+      add('look', 12);
+      add('bow', 6);
+      add('lie', 8);
+      add('come', 6);
+      add('sit', 12);
+      add('tilt', 6);
+      add('scratch', 6);
+      add('shake', 4);
+      add('yawn', 5);
+      add('stretch', 6);
+      add('aegyo', 5);
+      if (hasBed) add('nap', 6);
+      if (hasBowl) add('bowl', st.hunger < 60 ? 14 : 4);
+      if (species === 'dog') add('chase', 4);
     }
     const roll = () => {
       const total = w.reduce((sum, [, n]) => sum + n, 0);
@@ -547,10 +632,13 @@ export function PetActor({
     return { x: c.x * 0.5, z: c.z * 0.5 };
   }
 
-  const startAuto = () => {
+  const startAuto = () => startAct(pickAutoAct());
+
+  /** 특정 행동 시작 (자율 · 명령 · 손 · 등장) */
+  const startAct = (requested: AutoAct, fromCommand = false) => {
     const s = sim.current;
     const c = current.current;
-    let act = pickAutoAct();
+    let act = requested;
     // 실제 공간에서 우다다 돌 자리가 없으면(가구 사이 좁은 곳) 제자리 행동으로
     if (act === 'zoomies' && navMap()) {
       const r = 0.42 * c.scale;
@@ -562,7 +650,22 @@ export function PetActor({
       if (!ok) act = species === 'dog' ? 'chase' : 'bow';
     }
     s.lastAuto = act;
-    const base = { kind: 'auto' as const, act, t: 0, dur: 4, tx: c.x, tz: c.z, cx: c.x, cz: c.z, angle: 0, cue: 0, arrivedAt: -1 };
+    const base = {
+      kind: 'auto' as const,
+      act,
+      t: 0,
+      dur: 4,
+      tx: c.x,
+      tz: c.z,
+      cx: c.x,
+      cz: c.z,
+      angle: 0,
+      cue: 0,
+      arrivedAt: -1,
+      variant: Math.random(),
+      fromCommand,
+    };
+    if (fromCommand) setBusy(true);
     switch (act) {
       case 'wander': {
         const p = pickSpot(1.1 * c.scale);
@@ -615,6 +718,97 @@ export function PetActor({
         s.behavior = { ...base, dur: 7.5, tx: p.x, tz: unit < 1 ? p.z : Math.min(p.z, 0.9) };
         break;
       }
+      case 'sit':
+        s.behavior = { ...base, dur: 3.5 + Math.random() * 3 };
+        break;
+      case 'tilt':
+        s.behavior = { ...base, dur: 2.4 };
+        break;
+      case 'scratch':
+        s.behavior = { ...base, dur: 2.6 };
+        break;
+      case 'shake':
+        s.behavior = { ...base, dur: 1.7 };
+        break;
+      case 'yawn':
+        s.behavior = { ...base, dur: 2.6 };
+        break;
+      case 'stretch':
+        s.behavior = { ...base, dur: 3.2 };
+        break;
+      case 'roll':
+        s.behavior = { ...base, dur: 4.2 };
+        break;
+      case 'spin':
+        s.behavior = { ...base, dur: 2.2, angle: c.rotationY };
+        break;
+      case 'aegyo': {
+        // 사용자 앞으로 와서 (멀면) → 앉아 갸웃갸웃 → 조르기/손/발라당/뱅글 중 하나
+        const toCam = tmp.v3.set(camera.position.x - c.x, 0, camera.position.z - c.z);
+        const dist = toCam.length();
+        const want = unit < 1 ? 0.55 : 2.2;
+        let tx = c.x;
+        let tz = c.z;
+        if (dist > want * 1.25) {
+          toCam.normalize();
+          const p = clampToArea(c.x + toCam.x * (dist - want), c.z + toCam.z * (dist - want), R);
+          tx = p.x;
+          tz = unit < 1 ? p.z : Math.min(p.z, 0.9);
+        }
+        s.behavior = { ...base, dur: 9, tx, tz };
+        break;
+      }
+      case 'nap': {
+        const bed = arProps.bed;
+        if (!bed) {
+          s.behavior = { ...base, act: 'lie', dur: 8 };
+          break;
+        }
+        s.behavior = { ...base, dur: 14 + Math.random() * 10, tx: bed.x, tz: bed.z };
+        break;
+      }
+      case 'bowl': {
+        const bowl = arProps.bowl;
+        if (!bowl) {
+          s.behavior = { ...base, act: 'come', dur: 7.5 };
+          break;
+        }
+        // 그릇 앞, 펫 쪽에서 다가가는 자리
+        const dx = c.x - bowl.x;
+        const dz = c.z - bowl.z;
+        const l = Math.hypot(dx, dz) || 1;
+        const reach = bowlRadius() + MOUTH_REACH[species] * c.scale * 0.85;
+        s.behavior = { ...base, dur: 16, tx: bowl.x + (dx / l) * reach, tz: bowl.z + (dz / l) * reach, cx: bowl.x, cz: bowl.z };
+        break;
+      }
+      case 'toHand':
+        s.behavior = { ...base, dur: 9 };
+        break;
+      case 'enter': {
+        // 카메라 옆쪽 조금 떨어진 곳에서 걸어 들어오기
+        const fwd = tmp.v1.set(0, 0, -1).applyQuaternion(camera.quaternion);
+        fwd.y = 0;
+        if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+        fwd.normalize();
+        const side = base.variant < 0.5 ? 1 : -1;
+        const rx = -fwd.z * side;
+        const rz = fwd.x * side;
+        const dist = 3.2 * c.scale;
+        const sx = c.x + rx * dist + fwd.x * dist * 0.35;
+        const sz = c.z + rz * dist + fwd.z * dist * 0.35;
+        const tg0 = target.current;
+        s.behavior = { ...base, dur: 9, tx: c.x, tz: c.z, cx: sx, cz: sz };
+        tg0.x = sx;
+        tg0.z = sz;
+        c.x = sx;
+        c.z = sz;
+        tg0.rotationY = Math.atan2(base.tx - sx, base.tz - sz);
+        c.rotationY = tg0.rotationY;
+        s.prevX = sx;
+        s.prevZ = sz;
+        s.prevRot = c.rotationY;
+        break;
+      }
       case 'bow':
       default:
         s.behavior = { ...base, dur: 1.9 };
@@ -627,9 +821,41 @@ export function PetActor({
     handledCommand.current = command.id;
     if (busyRef.current || sleepingRef.current) return;
     if (sim.current.behavior.kind === 'auto') finishBehavior();
-    if (command.type === 'feed') startFeed();
+    if (command.type === 'call') startAct('aegyo', true);
+    else if (command.type === 'feed' && unit < 1 && arProps.bowl) {
+      // 실제 공간에 밥그릇이 있으면: 그릇에 사료를 담고 강아지가 와서 먹음
+      arProps.bowl.food = 1;
+      arProps.version++;
+      sound.nom();
+      startAct('bowl', true);
+    } else if (command.type === 'feed') startFeed();
     else startPlay();
   }, [command]);
+
+  // 점검용: 주소에 ?debugmap 이 있으면 콘솔에서 동작을 직접 실행 (window.__petAct('aegyo', 0.2))
+  useEffect(() => {
+    if (!window.location.search.includes('debugmap')) return undefined;
+    const w = window as unknown as {
+      __petAct?: (a: AutoAct, variant?: number) => void;
+      __petPose?: (pose: Record<string, number> | null) => void;
+    };
+    w.__petPose = (pose) => {
+      debugPose.current = pose;
+      if (sim.current.behavior.kind !== 'idle') finishBehavior();
+      sim.current.autoNext = now() + 600;
+    };
+    w.__petAct = (a, variant) => {
+      if (sim.current.behavior.kind !== 'idle') finishBehavior();
+      startAct(a);
+      const b = sim.current.behavior;
+      if (b.kind === 'auto' && variant !== undefined) b.variant = variant;
+      sim.current.autoNext = now() + 60;
+    };
+    return () => {
+      delete w.__petAct;
+      delete w.__petPose;
+    };
+  });
 
   // 언마운트 시 골골송 정리
   useEffect(
@@ -697,7 +923,7 @@ export function PetActor({
 
     const ab = s.behavior;
     if (ab.kind === 'auto') {
-      if (sleepingRef.current || liftedRef.current) {
+      if ((sleepingRef.current && ab.act !== 'nap') || liftedRef.current) {
         finishBehavior();
       } else {
         ab.t += dt;
@@ -710,7 +936,18 @@ export function PetActor({
         d.lie = 0;
         d.bow = 0;
         d.excited = 0;
+        EXTRA_POSE_KEYS.forEach((k) => {
+          d[k] = 0;
+        });
         const camYaw = relativeYaw(camera.position.x, camera.position.z);
+        // 사용자(카메라) 얼굴 높이를 올려다보는 각도
+        const head0 = headWorld(tmp.v4, 0);
+        const camPitch = -THREE.MathUtils.clamp(
+          Math.atan2(camera.position.y - head0.y, Math.hypot(camera.position.x - head0.x, camera.position.z - head0.z)),
+          0,
+          0.55,
+        );
+        const hearts = (n = 1) => particles.current?.emit('heart', headWorld(tmp.v1, 0.12), n);
 
         /** 일반 화면 모드에서 그 지점이 화면 안(버튼에 가리지 않는 곳)인지 */
         const onScreen = (x: number, z: number) => {
@@ -821,6 +1058,295 @@ export function PetActor({
               }
               if (statsRef.current.happiness > 50) d.happy = ab.t - ab.arrivedAt > 0.6 ? 1 : d.happy;
               if (ab.t - ab.arrivedAt > 1.9) ab.t = ab.dur;
+            }
+            break;
+          }
+          case 'sit': {
+            d.sit = 1;
+            d.lookYaw = camYaw * 0.7;
+            d.lookPitch = camPitch * 0.6;
+            if (ab.variant > 0.55 && ab.t > 1.4 && ab.t < 2.3) d.tilt = ab.variant > 0.78 ? 1 : -1;
+            if (ab.t > ab.dur - 0.6 && ab.t < ab.dur - 0.3) d.lick = 1;
+            break;
+          }
+          case 'tilt': {
+            // 고개 갸웃갸웃 ("응?")
+            if (ab.variant > 0.45) d.sit = 1;
+            d.lookYaw = camYaw;
+            d.lookPitch = camPitch;
+            const dir = ab.variant > 0.5 ? 1 : -1;
+            d.tilt = ab.t < 0.25 ? 0 : ab.t < 1.15 ? dir : ab.t < 2.0 ? -dir : 0;
+            if (ab.cue === 0 && ab.t > 0.3) {
+              ab.cue = 1;
+              if (species === 'dog' && ab.variant > 0.6) sound.whine();
+            }
+            break;
+          }
+          case 'scratch': {
+            d.sit = 1;
+            d.scratch = ab.t > 0.45 && ab.t < 2.2 ? 1 : 0;
+            if (ab.t > 2.25) d.shake = ab.t < 2.55 ? 0.5 : 0;
+            break;
+          }
+          case 'shake': {
+            d.shake = ab.t > 0.15 && ab.t < 1.35 ? 1 : 0;
+            if (ab.cue === 0 && ab.t > 0.18) {
+              ab.cue = 1;
+              sound.whoosh();
+            }
+            if (ab.cue === 1 && ab.t > 0.75) {
+              ab.cue = 2;
+              sound.whoosh();
+            }
+            break;
+          }
+          case 'yawn': {
+            if (ab.variant > 0.5) d.sit = 1;
+            d.yawn = ab.t > 0.3 && ab.t < 1.75 ? 1 : 0;
+            d.lick = ab.t > 1.95 && ab.t < 2.25 ? 1 : 0;
+            if (ab.cue === 0 && ab.t > 0.55) {
+              ab.cue = 1;
+              sound.voice(species, 'sleepy');
+            }
+            break;
+          }
+          case 'stretch': {
+            // 앞으로 쭉 → 하품 → 뒷다리 쭉
+            d.stretch = ab.t < 1.9 ? 1 : ab.t < 2.7 ? 0.45 : 0;
+            d.yawn = ab.t > 0.5 && ab.t < 1.5 ? 0.8 : 0;
+            d.lookPitch = -0.15;
+            break;
+          }
+          case 'roll': {
+            d.lookYaw = camYaw * 0.6;
+            if (ab.t < 0.55) d.lie = 1;
+            else if (ab.t < 3.7) {
+              d.roll = 1;
+              d.happy = 1;
+              d.excited = 1;
+              if (ab.cue === 0 && ab.t > 1.1) {
+                ab.cue = 1;
+                sound.voice(species, 'happy');
+                hearts(2);
+              }
+            }
+            break;
+          }
+          case 'spin': {
+            // 제자리 뱅글 → 플레이 바우
+            const dir = ab.variant > 0.5 ? 1 : -1;
+            if (ab.t < 1.3) {
+              tg.rotationY = ab.angle + easeInOut(ab.t / 1.3) * Math.PI * 2 * dir;
+              d.excited = 1;
+            } else {
+              d.bow = 1;
+              d.excited = 1;
+              d.lookYaw = camYaw;
+              if (ab.cue === 0) {
+                ab.cue = 1;
+                sound.voice(species, 'happy');
+              }
+            }
+            break;
+          }
+          case 'aegyo': {
+            if (ab.arrivedAt < 0) {
+              if (walkTo(ab.tx, ab.tz, 0.75 * c.scale, 11) || ab.t > 4) {
+                ab.arrivedAt = ab.t;
+                faceTowards(camera.position.x, camera.position.z);
+                ab.dur = ab.t + 6.2;
+              }
+              d.excited = 1;
+              d.happy = 1;
+            } else {
+              const a = ab.t - ab.arrivedAt;
+              faceTowards(camera.position.x, camera.position.z);
+              d.lookYaw = camYaw;
+              d.lookPitch = camPitch;
+              d.happy = 1;
+              d.excited = 0.6;
+              d.sit = 1;
+              if (a > 0.55 && a < 1.45) d.tilt = 1;
+              else if (a > 1.45 && a < 2.35) d.tilt = -1;
+              if (a > 2.4 && a < 5.0) {
+                const v = ab.variant;
+                if (v < 0.32) {
+                  d.beg = 1;
+                  d.excited = 1;
+                } else if (v < 0.58) {
+                  d.paw = 1;
+                } else if (v < 0.8) {
+                  d.sit = 0;
+                  d.roll = a > 2.6 ? 1 : 0;
+                  d.excited = 1;
+                } else {
+                  d.sit = 0;
+                  if (a < 3.7) tg.rotationY = Math.atan2(camera.position.x - c.x, camera.position.z - c.z) + easeInOut((a - 2.4) / 1.3) * Math.PI * 2;
+                  else d.bow = 1;
+                  d.excited = 1;
+                }
+                if (ab.cue === 0 && a > 2.6) {
+                  ab.cue = 1;
+                  sound.voice(species, 'happy');
+                  hearts(2);
+                }
+                if (ab.cue === 1 && a > 4.0) {
+                  ab.cue = 2;
+                  hearts(1);
+                }
+              }
+              if (a > 5.1 && a < 5.45) d.lick = 1;
+            }
+            break;
+          }
+          case 'nap': {
+            const bed = arProps.bed;
+            if (!bed) {
+              ab.t = ab.dur;
+              break;
+            }
+            if (ab.arrivedAt < 0) {
+              const dx = bed.x - c.x;
+              const dz = bed.z - c.z;
+              const close = Math.hypot(dx, dz) < 0.06 * c.scale + 0.02;
+              if (close || walkTo(bed.x, bed.z, 0.42 * c.scale, 8)) {
+                // 진짜 강아지처럼 제자리에서 한 바퀴 빙글 돌고 눕기
+                ab.arrivedAt = ab.t;
+                ab.angle = c.rotationY;
+              }
+              if (ab.t > 12 && ab.arrivedAt < 0) ab.t = ab.dur; // 못 가면 포기
+            } else {
+              const a = ab.t - ab.arrivedAt;
+              if (a < 1.3) tg.rotationY = ab.angle + easeInOut(a / 1.3) * Math.PI * 2;
+              else {
+                d.lie = 1;
+                d.happy = 0.35;
+                if (sleepingRef.current) ab.t = ab.dur; // 자는 시간이면 이대로 잠
+              }
+            }
+            break;
+          }
+          case 'bowl': {
+            const bowl = arProps.bowl;
+            if (!bowl) {
+              ab.t = ab.dur;
+              break;
+            }
+            if (ab.arrivedAt < 0) {
+              d.excited = bowl.food > 0 ? 1 : 0;
+              if (walkTo(ab.tx, ab.tz, (bowl.food > 0 ? 0.7 : 0.45) * c.scale, bowl.food > 0 ? 11 : 8) || ab.t > 9) {
+                ab.arrivedAt = ab.t;
+              }
+            } else {
+              const a = ab.t - ab.arrivedAt;
+              faceTowards(bowl.x, bowl.z);
+              if (bowl.food > 0.001) {
+                d.chew = 1;
+                d.happy = 0.6;
+                bowl.food = Math.max(0, bowl.food - dt / 3.8);
+                if (ab.t - ab.angle > 0.42) {
+                  ab.angle = ab.t;
+                  sound.nom();
+                }
+                ab.dur = ab.t + 1.2;
+              } else if (ab.fromCommand || ab.cue === 5) {
+                // 다 먹음 → 입맛 다시고 만족
+                if (ab.cue !== 5) {
+                  ab.cue = 5;
+                  ab.dur = ab.t + 1.2;
+                  hearts(2);
+                  sound.heartPop();
+                }
+                d.lick = 1;
+                d.happy = 1;
+              } else {
+                // 빈 그릇: 킁킁 → 사용자를 바라보며 낑낑 (밥 달라는 신호)
+                if (a < 1.4) d.sniff = 1;
+                else {
+                  d.sit = 1;
+                  d.lookYaw = camYaw;
+                  d.lookPitch = camPitch;
+                  if (ab.cue === 0) {
+                    ab.cue = 1;
+                    sound.whine();
+                    ab.dur = ab.t + 2.2;
+                  }
+                }
+              }
+            }
+            break;
+          }
+          case 'toHand': {
+            // 손을 내밀면 그 아래로 다가와 앉아서 손을 올려다보며 킁킁
+            if (!handState.present) {
+              if (t - handState.updatedAt > 1.2) ab.t = ab.dur;
+            }
+            let hx = camera.position.x;
+            let hz = camera.position.z;
+            let hy = camera.position.y;
+            if (handState.hasWorld) {
+              hx = handState.world.x;
+              hz = handState.world.z;
+              hy = handState.world.y;
+            }
+            // 손 바로 아래에 머리가 오도록 몸은 조금 뒤에
+            const dx = hx - c.x;
+            const dz = hz - c.z;
+            const l = Math.hypot(dx, dz) || 1;
+            const stopAt = (unit < 1 ? 0.38 : 0.9) * c.scale + (handState.hasWorld ? 0 : 1.2);
+            const tx = hx - (dx / l) * stopAt;
+            const tz = hz - (dz / l) * stopAt;
+            if (l > stopAt + 0.08 * c.scale && ab.arrivedAt < 0) {
+              walkTo(tx, tz, 0.8 * c.scale, 12);
+              d.excited = 1;
+            } else {
+              if (ab.arrivedAt < 0) ab.arrivedAt = ab.t;
+              faceTowards(hx, hz);
+              d.sit = 1;
+              d.happy = 1;
+              d.excited = 0.8;
+              const h0 = headWorld(tmp.v4, 0);
+              d.lookPitch = -THREE.MathUtils.clamp(Math.atan2(hy - h0.y, Math.hypot(hx - h0.x, hz - h0.z)), 0, 0.6);
+              if (ab.t - ab.angle > 0.7) {
+                ab.angle = ab.t;
+                sound.sniff();
+              }
+              // 손이 계속 있으면 머무르기
+              if (handState.present) ab.dur = Math.max(ab.dur, ab.t + 0.8);
+            }
+            break;
+          }
+          case 'enter': {
+            // 옆에서 종종종 걸어 들어와 → 앉아서 인사
+            if (ab.arrivedAt < 0) {
+              const dx = ab.tx - tg.x;
+              const dz = ab.tz - tg.z;
+              const dist = Math.hypot(dx, dz);
+              if (dist < 0.02 * c.scale) {
+                ab.arrivedAt = ab.t;
+              } else {
+                faceTowards(ab.tx, ab.tz);
+                const step = Math.min(0.62 * c.scale * dt, dist);
+                tg.x += (dx / dist) * step;
+                tg.z += (dz / dist) * step;
+                d.run = 1;
+                d.happy = 0.5;
+              }
+            } else {
+              const a = ab.t - ab.arrivedAt;
+              faceTowards(camera.position.x, camera.position.z);
+              d.lookYaw = camYaw;
+              d.lookPitch = camPitch;
+              d.sit = a > 0.3 ? 1 : 0;
+              d.happy = 1;
+              d.excited = 0.7;
+              if (a > 1.0 && a < 1.8) d.tilt = 1;
+              if (ab.cue === 0 && a > 0.5) {
+                ab.cue = 1;
+                sound.voice(species, 'call');
+                hearts(1);
+              }
+              if (a > 2.6) ab.t = ab.dur;
             }
             break;
           }
@@ -1158,6 +1684,85 @@ export function PetActor({
       }
     }
 
+    /* ---------- 실제 공간에 처음 나타날 때: 옆에서 종종종 걸어 들어오기 ---------- */
+    if (s.prevHidden && !hiddenRef.current && unit < 1 && s.behavior.kind === 'idle' && !sleepingRef.current) {
+      startAct('enter');
+    }
+    s.prevHidden = hiddenRef.current;
+
+    const cur = s.behavior;
+    const calm =
+      !busyRef.current &&
+      !sleepingRef.current &&
+      !liftedRef.current &&
+      !hiddenRef.current &&
+      (cur.kind === 'idle' || (cur.kind === 'auto' && INTERRUPTIBLE.has(cur.act)));
+
+    /* ---------- 가까이 들여다보면 애교 (실제 공간) ---------- */
+    if (unit < 1 && calm && t > s.aegyoNext) {
+      const hw = headWorld(tmp.v5, 0);
+      const horiz = Math.hypot(camera.position.x - hw.x, camera.position.z - hw.z);
+      tmp.ndc.copy(hw).project(camera);
+      if (horiz < 0.62 && Math.abs(tmp.ndc.x) < 0.45 && Math.abs(tmp.ndc.y) < 0.55) {
+        s.lookCloseFor += dt;
+        if (s.lookCloseFor > 1.0) {
+          s.lookCloseFor = 0;
+          s.aegyoNext = t + 22;
+          if (cur.kind === 'auto') finishBehavior();
+          startAct('aegyo');
+        }
+      } else {
+        s.lookCloseFor = 0;
+      }
+    }
+
+    /* ---------- 손: 쓰다듬기 · 손 내밀면 다가오기 ---------- */
+    d.lean = s.behavior.kind === 'auto' ? d.lean : 0;
+    if (handState.present && !hiddenRef.current && !liftedRef.current) {
+      const hw = headWorld(tmp.v5, 0);
+      let near = false;
+      let side = 0;
+      if (unit < 1 && handState.hasWorld) {
+        const back = tmp.v4.set(c.x, c.floorY + 0.62 * c.scale, c.z);
+        const thr = 0.12 * THREE.MathUtils.clamp(c.scale / 0.22, 0.7, 1.4);
+        near = handState.world.distanceTo(hw) < thr + 0.04 || handState.world.distanceTo(back) < thr + 0.05;
+        side = THREE.MathUtils.clamp(relativeYaw(handState.world.x, handState.world.z), -1, 1);
+      } else {
+        tmp.ndc.copy(hw).project(camera);
+        const hx = tmp.ndc.x;
+        const hy = tmp.ndc.y;
+        const backN = tmp.v4.set(c.x, 0.6 * c.scale, c.z).project(camera);
+        near =
+          Math.hypot(handState.ndc.x - hx, handState.ndc.y - hy) < 0.22 ||
+          Math.hypot(handState.ndc.x - backN.x, handState.ndc.y - backN.y) < 0.25;
+        side = THREE.MathUtils.clamp((handState.ndc.x - hx) * 3, -1, 1);
+      }
+      if (near && handState.screenSpeed > 0.35) {
+        // 화면 밖 내 손으로 쓰다듬기 — 터치로 쓰다듬은 것과 똑같이 반응
+        if (t - s.handStrokeAt > 0.3) {
+          const first = t - s.handStrokeLast > 1.2;
+          s.handStrokeAt = t;
+          handlers.current.onStroke?.(first);
+        }
+        s.handStrokeLast = t;
+        d.lean = side;
+      } else if (!near && handState.open && handState.steadyFor > 0.6 && t > s.handNext && calm) {
+        s.handNext = t + 5;
+        if (s.behavior.kind === 'auto') finishBehavior();
+        startAct('toHand');
+      }
+    }
+
+    if (debugPose.current) {
+      EXTRA_POSE_KEYS.forEach((k) => {
+        d[k] = 0;
+      });
+      d.lie = 0;
+      d.bow = 0;
+      d.sleep = 0;
+      Object.assign(d, debugPose.current);
+    }
+
     /* ---------- 펫 변환 적용 (목표값을 부드럽게 따라감) ---------- */
     c.x = damp(c.x, tg.x, 14, dt);
     c.z = damp(c.z, tg.z, 14, dt);
@@ -1165,9 +1770,28 @@ export function PetActor({
     c.rotationY = damp(c.rotationY, tg.rotationY, b.kind === 'play' ? 9 : 12, dt);
     c.lift = damp(c.lift, liftedRef.current ? 1 : 0, 10, dt);
 
+    // 실제 이동·회전 속도 → 걸음 주기 (발이 미끄러지지 않게)
+    {
+      const inv = 1 / Math.max(dt, 1e-3);
+      const spd = (Math.hypot(c.x - s.prevX, c.z - s.prevZ) * inv) / Math.max(c.scale, 1e-3);
+      const trn = wrapAngle(c.rotationY - s.prevRot) * inv;
+      s.prevX = c.x;
+      s.prevZ = c.z;
+      s.prevRot = c.rotationY;
+      d.speed = liftedRef.current ? 0 : Math.min(spd, 4);
+      d.turn = liftedRef.current ? 0 : THREE.MathUtils.clamp(trn, -8, 8);
+    }
+
+    // 방석 위에 올라가면 방석 높이만큼 (푹신하게 조금 파묻힘)
+    {
+      const bed = unit < 1 ? arProps.bed : null;
+      const onBed = bed ? Math.hypot(c.x - bed.x, c.z - bed.z) < arProps.unit * 0.55 : false;
+      c.floorY = damp(c.floorY, onBed ? arProps.unit * 0.11 : 0, 6, dt);
+    }
+
     const pet = petRef.current;
     if (pet) {
-      pet.position.set(c.x, c.lift * LIFT_HEIGHT * c.scale + c.hop, c.z);
+      pet.position.set(c.x, c.lift * LIFT_HEIGHT * c.scale + c.hop + c.floorY, c.z);
       pet.rotation.y = c.rotationY;
       pet.scale.setScalar(c.scale);
     }

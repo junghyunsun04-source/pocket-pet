@@ -57,7 +57,7 @@ export function ConfirmDialog({
           <button
             type="button"
             onClick={onConfirm}
-            className="h-12 rounded-[16px] bg-gradient-to-r from-pet-coral to-[#FF7AA2] text-[15px] font-bold text-white shadow-glow transition active:scale-95"
+            className="h-12 rounded-[16px] bg-[#F2703B] text-[15px] font-bold text-white transition active:scale-95"
           >
             {confirmLabel}
           </button>

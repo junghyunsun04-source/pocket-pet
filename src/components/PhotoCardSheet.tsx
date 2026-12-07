@@ -151,7 +151,7 @@ export function PhotoCardSheet({ photo, info, intent, onClose, onToast }: Props)
             disabled={busy}
             onClick={save}
             className={`flex h-13 items-center justify-center gap-2 rounded-[18px] py-3.5 text-[15px] font-bold transition active:scale-[0.97] disabled:opacity-50 ${
-              intent === 'save' ? 'bg-gradient-to-r from-pet-coral to-[#FF7AA2] text-white shadow-glow' : 'bg-white text-pet-ink'
+              intent === 'save' ? 'bg-[#F2703B] text-white' : 'bg-white text-pet-ink'
             }`}
           >
             <Download className="h-5 w-5" />
@@ -162,7 +162,7 @@ export function PhotoCardSheet({ photo, info, intent, onClose, onToast }: Props)
             disabled={busy}
             onClick={() => void share()}
             className={`flex h-13 items-center justify-center gap-2 rounded-[18px] py-3.5 text-[15px] font-bold transition active:scale-[0.97] disabled:opacity-50 ${
-              intent === 'share' ? 'bg-gradient-to-r from-pet-coral to-[#FF7AA2] text-white shadow-glow' : 'bg-white text-pet-ink'
+              intent === 'share' ? 'bg-[#F2703B] text-white' : 'bg-white text-pet-ink'
             }`}
           >
             <Share2 className="h-5 w-5" />

@@ -16,6 +16,8 @@ import { StartScreen } from './components/StartScreen';
 import { Onboarding } from './components/Onboarding';
 import { HUD } from './components/HUD';
 import { prewarmSculpt } from './lib/sculpt/prewarm';
+import { handState } from './lib/handState';
+import { arProps } from './lib/arProps';
 import { PhotoCardSheet } from './components/PhotoCardSheet';
 import { capturePhoto, type CapturedPhoto } from './lib/photoCapture';
 import type { CardInfo } from './lib/photoCard';
@@ -313,6 +315,76 @@ export default function App() {
     issue('play');
   }, [guardAction, issue, pet.stats.energy, showToast]);
 
+  /** 이름 부르기: 다가와서 애교 */
+  const handleCall = useCallback(() => {
+    if (!guardAction()) return;
+    setShowHint(false);
+    sound.voice(profile?.species ?? 'dog', 'call');
+    issue('call');
+  }, [guardAction, issue, profile?.species]);
+
+  /* ---------- 손 인식 ---------- */
+  const [handsEnabled, setHandsEnabled] = useState(() => {
+    try {
+      return localStorage.getItem('pocket-pet:hands') !== 'off';
+    } catch {
+      return true;
+    }
+  });
+  const [handStatus, setHandStatus] = useState(handState.status);
+  useEffect(() => {
+    const id = window.setInterval(() => setHandStatus(handState.status), 500);
+    return () => window.clearInterval(id);
+  }, []);
+  const handleToggleHands = useCallback(() => {
+    sound.tap();
+    setHandsEnabled((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem('pocket-pet:hands', next ? 'on' : 'off');
+      } catch {
+        /* 무시 */
+      }
+      showToast(next ? '손 인식을 켰어요. 손을 내밀어 보세요' : '손 인식을 껐어요');
+      return next;
+    });
+  }, [showToast]);
+
+  /* ---------- 실제 공간 살림살이 (방석 · 밥그릇) ---------- */
+  const [placingProp, setPlacingProp] = useState<'bed' | 'bowl' | null>(null);
+  const [propsTick, setPropsTick] = useState(0);
+  const handlePlaceProp = useCallback((kind: 'bed' | 'bowl') => {
+    sound.tap();
+    arProps.placing = kind;
+    setPlacingProp(kind);
+  }, []);
+  const handleCancelProp = useCallback(() => {
+    sound.tap();
+    arProps.placing = null;
+    setPlacingProp(null);
+  }, []);
+  const handleCommitProp = useCallback(() => {
+    const pv = arProps.preview;
+    const kind = arProps.placing;
+    if (!pv || !pv.ok || !kind) return;
+    if (kind === 'bed') arProps.bed = { x: pv.x, z: pv.z, rotY: pv.rotY };
+    else arProps.bowl = { x: pv.x, z: pv.z, rotY: pv.rotY, food: arProps.bowl?.food ?? 0 };
+    arProps.placing = null;
+    arProps.version++;
+    setPlacingProp(null);
+    setPropsTick((v) => v + 1);
+    sound.boop();
+    showToast(kind === 'bed' ? '방석을 놓았어요. 졸리면 여기서 쉬어요' : '밥그릇을 놓았어요. 밥을 주면 여기에 담겨요');
+  }, [showToast]);
+  const handleClearProps = useCallback(() => {
+    sound.tap();
+    arProps.bed = null;
+    arProps.bowl = null;
+    arProps.version++;
+    setPropsTick((v) => v + 1);
+  }, []);
+  void propsTick;
+
   const handleWake = useCallback(() => {
     sound.unlock();
     sound.tap();
@@ -493,11 +565,15 @@ export default function App() {
   }, [realAR, mode, camera, showToast, preloadXR8, openQuickLookFallback]);
 
   const handleXRReplace = useCallback(() => {
+    arProps.placing = null;
+    setPlacingProp(null);
     sound.tap();
     setXrReplaceSignal((v) => v + 1);
   }, []);
 
   const handleXRExit = useCallback(() => {
+    arProps.placing = null;
+    setPlacingProp(null);
     sound.tap();
     if (xr8Runtime) {
       xr8Runtime.stop();
@@ -541,6 +617,7 @@ export default function App() {
   /* ---------- 3D 씬 → 상태 반영 ---------- */
   const handleActionComplete = useCallback(
     (type: PetActionType) => {
+      if (type === 'call') return;
       if (type === 'feed') {
         pet.feed();
         showToast(`냠냠! 포만감 +${ACTION_EFFECTS.feed.hunger}`);
@@ -598,6 +675,7 @@ export default function App() {
           xrReplaceSignal={xrReplaceSignal}
           onXRPlacedChange={handleXRPlacedChange}
           onXRSurfaceFound={setXrSurfaceFound}
+          handsEnabled={handsEnabled}
           onInteract={handleInteract}
           onPetStroke={handlePetStroke}
           onWakeByTouch={handleWakeByTouch}
@@ -628,6 +706,18 @@ export default function App() {
           onPlay={handlePlay}
           onPhotoCard={handlePhotoCard}
           onShare={handleShare}
+          onCall={handleCall}
+          handsAvailable={mode === 'camera' || Boolean(xr8Runtime)}
+          handsEnabled={handsEnabled}
+          handStatus={handStatus}
+          onToggleHands={handleToggleHands}
+          placingProp={placingProp}
+          hasBed={Boolean(arProps.bed)}
+          hasBowl={Boolean(arProps.bowl)}
+          onPlaceProp={handlePlaceProp}
+          onCommitProp={handleCommitProp}
+          onCancelProp={handleCancelProp}
+          onClearProps={handleClearProps}
           onWake={handleWake}
           realAR={realAR}
           realARPreparing={realARPreparing}
