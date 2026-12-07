@@ -8,6 +8,7 @@ import { AR_UNIT_FLOOR, arUnitForSurface } from '../lib/realAR';
 import { RealLightRig } from './RealLightRig';
 import { ARFurniture, HandBridge, HandOccluder, SceneOccluders } from './ARExtras';
 import { resetArProps } from '../lib/arProps';
+import { petRegistry } from '../lib/petRegistry';
 import { captureBridge, fulfillEngineCapture } from '../lib/photoCapture';
 import { applyXRLightEstimate, sampleDrawable } from '../lib/realLight';
 
@@ -166,19 +167,37 @@ function createSurfaceAtPlacement(
   cameraHeight: number,
   buffer: SampleBuffer,
   toLocal: (x: number, y: number, z: number, out: THREE.Vector3) => THREE.Vector3,
+  trusted = true,
 ): number {
   const unit = arUnitForSurface(cameraHeight);
+  buildSurface(unit, buffer, toLocal, trusted);
+  activeSurface.vizUntil = performance.now() / 1000 + 7;
+  return unit;
+}
+
+/**
+ * 공간 지도를 (다시) 만듦 — 모아 둔 실제 점 전부를 "지금의 바닥 기준"으로 다시 분류.
+ * 임시 바닥 높이가 보정되면 예전 기준으로 분류된 칸(바닥이 물체로 잘못 들어간 칸)을 버리기 위해 사용.
+ */
+function buildSurface(
+  unit: number,
+  buffer: SampleBuffer,
+  toLocal: (x: number, y: number, z: number, out: THREE.Vector3) => THREE.Vector3,
+  trusted: boolean,
+  petAt?: THREE.Vector3,
+) {
   const map = new SurfaceMap(unit * 1.05);
+  map.trusted = trusted;
   // 탭한 자리 주변은 방금 확인한 면 → 처음부터 다닐 수 있음
   map.seed(Math.max(0.1, unit * 0.75));
+  // 펫이 이미 걸어가 있는 자리도 다닐 수 있는 곳으로 유지
+  if (petAt) map.seed(Math.max(0.1, unit * 0.6), petAt.x, petAt.z);
   const v = new THREE.Vector3();
   for (const smp of buffer.all()) {
     toLocal(smp.x, smp.y, smp.z, v);
     map.add(v.x, v.y, v.z, smp.kind, smp.dist);
   }
   activeSurface.map = map;
-  activeSurface.vizUntil = performance.now() / 1000 + 7;
-  return unit;
 }
 
 /** 화면 곳곳에서 매 프레임 몇 개씩 hitTest 할 지점 */
@@ -556,6 +575,9 @@ function XR8Bridge({
     originY: 0,
     yaw: 0,
     settle: 0,
+    unit: 0.22,
+    mapOriginY: 0,
+    lastRebuild: 0,
     sampleIndex: 0,
     buffer: new SampleBuffer(),
     v: new THREE.Vector3(),
@@ -567,6 +589,7 @@ function XR8Bridge({
     const st = state.current;
     st.placed = false;
     st.placeInv.identity();
+    if (window.location.search.includes('debugmap')) (window as unknown as { __xr8st: unknown }).__xr8st = st;
 
     // R3F 자체 루프를 멈추고, 엔진 프레임에 맞춰 직접 렌더링
     setFrameloop('never');
@@ -671,9 +694,15 @@ function XR8Bridge({
             st.yaw = yaw;
             st.settle = 0;
             if (reticle) reticle.visible = false;
-            const unit = createSurfaceAtPlacement(p.y - st.reticle.y, st.buffer, (x, y, z, out) =>
-              out.set(x, y, z).applyMatrix4(st.placeInv),
+            const unit = createSurfaceAtPlacement(
+              p.y - st.reticle.y,
+              st.buffer,
+              (x, y, z, out) => out.set(x, y, z).applyMatrix4(st.placeInv),
+              !st.provisional,
             );
+            st.unit = unit;
+            st.mapOriginY = st.originY;
+            st.lastRebuild = nowS;
             callbacks.current.onPlacedChange(true, unit);
             try {
               navigator.vibrate?.(15);
@@ -701,8 +730,22 @@ function XR8Bridge({
               st.one,
             );
             st.placeInv.copy(st.m).invert();
-            st.settle = Math.abs(st.originY - prev) < 0.002 ? st.settle + 1 : 0;
+            st.settle = Math.abs(st.originY - prev) < 0.004 ? st.settle + 1 : 0;
             if (st.settle > 45) st.provisional = false; // 충분히 안정되면 보정 끝
+            // 바닥 높이가 바뀌었으면 지도를 새 기준으로 다시 만듦 (어긋난 높이로 쌓인 "가짜 물체" 제거)
+            const drift = Math.abs(st.originY - st.mapOriginY) > 0.012 && nowS - st.lastRebuild > 0.5;
+            if (drift || !st.provisional) {
+              const pet = petRegistry.object;
+              buildSurface(
+                st.unit,
+                st.buffer,
+                (x, y, z, out) => out.set(x, y, z).applyMatrix4(st.placeInv),
+                !st.provisional,
+                pet ? pet.getWorldPosition(st.hit) : undefined,
+              );
+              st.mapOriginY = st.originY;
+              st.lastRebuild = nowS;
+            }
           }
         }
       }
@@ -937,7 +980,7 @@ export function ARScene({
 
         {/* 실제 공간: 방석·밥그릇, 가구 가림막 */}
         {inXR && xrPlaced && <ARFurniture unit={unit} />}
-        {Boolean(xr8Runtime) && xrPlaced && <SceneOccluders />}
+        {Boolean(xr8Runtime) && xrPlaced && <SceneOccluders unit={unit} />}
 
         {/* 손 인식: 카메라 영상을 읽을 수 있는 모드에서만 (일반 카메라 · 아이폰 실제 공간) */}
         {handsEnabled && !xrSession && (mode === 'camera' || Boolean(xr8Runtime)) && (!inXR || xrPlaced) && (

@@ -32,7 +32,14 @@ export const handRaw = {
   screen: null as { x: number; y: number }[] | null,
   world: null as { x: number; y: number; z: number }[] | null,
   at: 0,
+  /** 연속으로 손이 인식된 횟수 — 한두 번 스친 오인식(바닥 무늬 등)은 무시하기 위함 */
+  streak: 0,
 };
+
+/** 손으로 인정하는 최소 연속 인식 횟수 (약 12회/초 → 0.25초) */
+const MIN_STREAK = 3;
+/** 손목~가운데 손가락 뿌리 길이의 최소 화면 크기 (NDC, 화면 폭 2 기준) — 너무 작게 잡힌 건 손이 아님 */
+const MIN_HAND_SIZE = 0.1;
 
 export function ensureHandTracker(): Promise<boolean> {
   if (landmarker) return Promise.resolve(true);
@@ -51,9 +58,9 @@ export function ensureHandTracker(): Promise<boolean> {
               baseOptions: { modelAssetPath: url(), delegate },
               runningMode: 'VIDEO',
               numHands: 1,
-              minHandDetectionConfidence: 0.55,
-              minHandPresenceConfidence: 0.5,
-              minTrackingConfidence: 0.5,
+              minHandDetectionConfidence: 0.7,
+              minHandPresenceConfidence: 0.7,
+              minTrackingConfidence: 0.6,
             });
           } catch (e) {
             lastErr = e;
@@ -82,6 +89,7 @@ export function stopHandTracking() {
   clearHand();
   handRaw.screen = null;
   handRaw.world = null;
+  handRaw.streak = 0;
 }
 
 /**
@@ -129,10 +137,14 @@ export function detectHandFrame(
   } catch {
     return;
   }
-  if (res.landmarks.length && res.worldLandmarks.length) {
+  const score = res.handedness?.[0]?.[0]?.score ?? 1;
+  if (res.landmarks.length && res.worldLandmarks.length && score >= 0.75) {
     handRaw.screen = res.landmarks[0].map((p) => ({ x: p.x, y: p.y }));
     handRaw.world = res.worldLandmarks[0].map((p) => ({ x: p.x, y: p.y, z: p.z }));
     handRaw.at = ts / 1000;
+    handRaw.streak++;
+  } else {
+    handRaw.streak = 0;
   }
 }
 
@@ -151,9 +163,9 @@ const tmpV = new THREE.Vector3();
  */
 export function updateHand3D(camera: THREE.Camera, metric: boolean, fallbackDepth: number) {
   const now = performance.now() / 1000;
-  const fresh = handRaw.screen && handRaw.world && now - handRaw.at < 0.3;
+  const fresh = handRaw.screen && handRaw.world && now - handRaw.at < 0.3 && handRaw.streak >= MIN_STREAK;
   if (!fresh) {
-    if (handState.present && now - handRaw.at > 0.3) clearHand();
+    if (handState.present) clearHand();
     return;
   }
   const scr = handRaw.screen!;
@@ -170,6 +182,11 @@ export function updateHand3D(camera: THREE.Camera, metric: boolean, fallbackDept
   const a = camXY(0);
   const b = camXY(9);
   const lenScreen = Math.hypot(a.x - b.x, a.y - b.y);
+  // 화면에서 너무 작게 잡힌 "손" = 멀리 있는 무늬·사물의 오인식 → 손으로 치지 않음
+  if (Math.hypot(a.nx - b.nx, a.ny - b.ny) < MIN_HAND_SIZE) {
+    if (handState.present) clearHand();
+    return;
+  }
   const lenWorld = Math.hypot(wl[0].x - wl[9].x, wl[0].y - wl[9].y, wl[0].z - wl[9].z) || 0.085;
   let depth = THREE.MathUtils.clamp(lenWorld / Math.max(lenScreen, 1e-4), 0.12, 1.4);
   let k = 1; // 장면 단위 / m

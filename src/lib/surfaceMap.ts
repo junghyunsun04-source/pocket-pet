@@ -36,6 +36,13 @@ export class SurfaceMap {
   private block = new Float32Array(SIZE * SIZE);
   /** 장애물 칸의 높이 (가림막용) */
   private top = new Float32Array(SIZE * SIZE);
+  /** 장애물 칸에서 본 가장 낮은 점 (높이 분포 확인용: 진짜 물체는 옆면 점들이 여러 높이에 찍힘) */
+  private low = new Float32Array(SIZE * SIZE).fill(9);
+  /**
+   * 바닥 높이가 확정되었는지. 임시 바닥 위에 놓아 높이를 보정하는 동안엔 false →
+   * 가림막을 쓰지 않음 (어긋난 높이 때문에 바닥 전체가 "물체"로 보이는 문제 방지)
+   */
+  trusted = true;
   /** 펫 키(미터) — 이보다 높은 점은 "머리 위"라 장애물로 치지 않음 */
   petHeight: number;
   /** 지도가 바뀔 때마다 증가 (시각화 갱신용) */
@@ -59,12 +66,12 @@ export class SurfaceMap {
   }
 
   /** 놓은 자리 주변은 이미 확인된 면이므로 처음부터 다닐 수 있게 */
-  seed(radius: number) {
+  seed(radius: number, cx = 0, cz = 0) {
     const n = Math.ceil(radius / CELL);
     for (let dz = -n; dz <= n; dz++) {
       for (let dx = -n; dx <= n; dx++) {
         if (Math.hypot(dx, dz) * CELL > radius) continue;
-        const i = this.idx(dx * CELL, dz * CELL);
+        const i = this.idx(cx + dx * CELL, cz + dz * CELL);
         if (i >= 0) this.free[i] = Math.max(this.free[i], 2.5);
       }
     }
@@ -109,6 +116,7 @@ export class SurfaceMap {
       this.block[i] = Math.min(MAX_EVIDENCE, this.block[i] + w);
       this.free[i] = Math.max(0, this.free[i] - 0.5 * w);
       this.top[i] = Math.max(this.top[i] * 0.995, y);
+      this.low[i] = Math.min(this.low[i], y);
     } else if (y > this.petHeight + 0.1 && y < 1.6) {
       // 펫 키보다 높은 점: 길은 막지 않지만, 그 칸 아래쪽이 물체로 채워져 있을 수 있어 높이만 기록
       // (식탁 상판처럼 아래가 비어 있는 경우도 있으므로 확실한 장애물 칸에만 가림막으로 사용)
@@ -207,16 +215,75 @@ export class SurfaceMap {
 
   /** 가림막용: 확실한 장애물 칸과 그 높이 */
   forEachObstacle(maxDist: number, fn: (x: number, z: number, top: number) => void) {
+    this.forEachOccluder(maxDist, [], fn);
+  }
+
+  /**
+   * 가림막용 장애물 칸 — "확실한 물체"만.
+   *  - 증거가 충분하고(여러 번 겹쳐 관측), 높이가 펫을 가릴 만하고,
+   *  - 주변에 같은 장애물 칸이 여럿 붙어 있고(덩어리), 높이 분포가 있어야(옆면) 인정
+   *  - 펫이 서 있는 자리·놓은 자리(확인된 바닥) 근처는 절대 가림막 없음
+   *  - 주변 바닥 대부분이 "물체"로 나오면 = 바닥 높이 추정이 어긋난 것 → 가림막 전부 끔
+   * @returns 가림막 칸 수
+   */
+  forEachOccluder(
+    maxDist: number,
+    keepOut: readonly { x: number; z: number; r: number }[],
+    fn: (x: number, z: number, top: number) => void,
+  ): number {
+    if (!this.trusted) return 0;
     const n = Math.ceil(maxDist / CELL);
+    const cand: number[] = [];
+    let known = 0;
+    let near = 0;
     for (let iz = HALF - n; iz <= HALF + n; iz++) {
-      if (iz < 0 || iz >= SIZE) continue;
+      if (iz < 1 || iz >= SIZE - 1) continue;
       for (let ix = HALF - n; ix <= HALF + n; ix++) {
-        if (ix < 0 || ix >= SIZE) continue;
+        if (ix < 1 || ix >= SIZE - 1) continue;
         const i = iz * SIZE + ix;
-        if (this.block[i] < 3 || this.top[i] < 0.06 || this.stateAt(i) !== CellState.Blocked) continue;
-        fn((ix - HALF) * CELL, (iz - HALF) * CELL, this.top[i]);
+        const st = this.stateAt(i);
+        const dx = (ix - HALF) * CELL;
+        const dz = (iz - HALF) * CELL;
+        const close = dx * dx + dz * dz < 1.44;
+        if (close && st !== CellState.Unknown) known++;
+        if (st !== CellState.Blocked || this.block[i] < 4 || this.top[i] < 0.08) continue;
+        if (close) near++;
+        cand.push(i);
       }
     }
+    // 바닥 높이가 어긋났을 때의 전형적 모습: 넓은 바닥이 한꺼번에 낮은 "물체"로 분류됨
+    if (known > 60 && near > known * 0.3) return 0;
+    let count = 0;
+    for (const i of cand) {
+      const ix = i % SIZE;
+      const iz = (i - ix) / SIZE;
+      const x = (ix - HALF) * CELL;
+      const z = (iz - HALF) * CELL;
+      let skip = false;
+      for (const k of keepOut) {
+        if ((x - k.x) ** 2 + (z - k.z) ** 2 < k.r * k.r) {
+          skip = true;
+          break;
+        }
+      }
+      if (skip) continue;
+      // 덩어리 확인: 8방향 이웃 중 장애물 칸이 3개 이상
+      let nb = 0;
+      for (let dz = -1; dz <= 1; dz++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dz) continue;
+          const j = i + dz * SIZE + dx;
+          if (this.block[j] >= 2 && this.top[j] >= 0.05 && this.stateAt(j) === CellState.Blocked) nb++;
+        }
+      }
+      if (nb < 3) continue;
+      // 높이 분포: 윗면 점만 한 높이로 찍힌 칸(=살짝 들뜬 바닥으로 오인)은 꽤 높을 때만 인정
+      const spread = this.top[i] - this.low[i];
+      if (spread < 0.04 && this.top[i] < 0.2) continue;
+      fn(x, z, this.top[i]);
+      count++;
+    }
+    return count;
   }
 
   /** 시각화용: 다닐 수 있는/막힌 칸 목록 (중심 주변 maxDist 안) */

@@ -87,6 +87,7 @@ const PALM_SAMPLES = 10;
 const HAND_SPHERES = BONES.length * PER_BONE + PALM_TRIS.length * PALM_SAMPLES;
 
 export function HandOccluder() {
+  const camera = useThree((s) => s.camera);
   const mat = useOccluderMaterial();
   const ref = useRef<THREE.InstancedMesh>(null);
   const geo = useMemo(() => new THREE.SphereGeometry(1, 10, 8), []);
@@ -104,15 +105,25 @@ export function HandOccluder() {
   useFrame(() => {
     const mesh = ref.current;
     if (!mesh) return;
-    mesh.visible = handState.present;
-    if (!handState.present) return;
+    // 손이 확실히 인식됐고, 펫보다 카메라에 가까울 때만 가림 (오인식·깊이 오차로 펫이 사라지는 것 방지)
+    let show = handState.present;
+    if (show) {
+      const P0 = handState.points;
+      const handD = camera.position.distanceTo(handState.world);
+      const pet = petRegistry.object;
+      const petD = pet ? camera.position.distanceTo(pet.getWorldPosition(v)) : Infinity;
+      // 손은 팔이 닿는 거리(약 0.9m) 안에만 있음. 펫보다 뒤로 계산된 손은 깊이 추정 오류
+      show = (!handState.hasWorld || (handD < 0.9 && P0[0].distanceTo(P0[9]) > 0.03)) && handD < petD - 0.04;
+    }
+    mesh.visible = show;
+    if (!show) return;
     const P = handState.points;
     // 손 크기에 맞춘 반지름 (손목~가운데 뿌리 ≈ 9cm 기준)
     const s = P[0].distanceTo(P[9]) / 0.09;
     let n = 0;
     for (const [a, b] of BONES) {
       const finger = a !== 0 && !(a === 5 && b === 9) && !(a === 9 && b === 13) && !(a === 13 && b === 17);
-      const r = (finger ? 0.0095 : 0.012) * s;
+      const r = (finger ? 0.0085 : 0.011) * s;
       for (let k = 0; k < PER_BONE; k++) {
         v.copy(P[a]).lerp(P[b], k / (PER_BONE - 1));
         m.compose(v, q, sc.setScalar(r));
@@ -125,7 +136,7 @@ export function HandOccluder() {
         const u = ((k * 0.618) % 1) * 0.9 + 0.05;
         const w = ((k * 0.382 + 0.2) % 1) * (1 - u);
         v.copy(P[a]).multiplyScalar(1 - u - w).addScaledVector(P[b], u).addScaledVector(P[c], w);
-        m.compose(v, q, sc.setScalar(0.02 * s));
+        m.compose(v, q, sc.setScalar(0.018 * s));
         mesh.setMatrixAt(n++, m);
       }
     }
@@ -141,11 +152,11 @@ export function HandOccluder() {
  * → 펫이 소파·의자 뒤로 가면 실제로 가려짐
  * ===================================================================== */
 const MAX_BOXES = 1800;
-export function SceneOccluders() {
+export function SceneOccluders({ unit }: { unit: number }) {
   const mat = useOccluderMaterial();
   const ref = useRef<THREE.InstancedMesh>(null);
   const geo = useMemo(() => new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), []);
-  const st = useRef({ t: 0, version: -1, m: new THREE.Matrix4() });
+  const st = useRef({ t: 0, version: -1, px: 1e9, pz: 1e9, m: new THREE.Matrix4(), v: new THREE.Vector3() });
 
   useEffect(() => {
     const mesh = ref.current;
@@ -159,16 +170,41 @@ export function SceneOccluders() {
   useFrame((_, delta) => {
     const mesh = ref.current;
     const map = activeSurface.map;
-    if (!mesh || !map) return;
+    if (!mesh) return;
+    if (!map || !map.trusted) {
+      mesh.count = 0;
+      return;
+    }
     const s = st.current;
     s.t += delta;
-    if (s.t < 0.5 || map.version === s.version) return;
+    // 펫 위치 (가림막 금지 구역 중심)
+    const pet = petRegistry.object;
+    let px = 0;
+    let pz = 0;
+    if (pet) {
+      pet.getWorldPosition(s.v);
+      px = s.v.x;
+      pz = s.v.z;
+    }
+    const moved = Math.hypot(px - s.px, pz - s.pz) > 0.03;
+    if (s.t < 0.25 || (map.version === s.version && !moved)) return;
     s.t = 0;
     s.version = map.version;
+    s.px = px;
+    s.pz = pz;
+    // 펫 몸이 있는 자리 + 놓을 때 직접 확인한 바닥 + 방석·밥그릇 자리는 가림막 금지
+    const keepOut: { x: number; z: number; r: number }[] = [
+      { x: px, z: pz, r: unit * 0.6 + 0.05 },
+      { x: 0, z: 0, r: Math.max(0.12, unit * 0.75) },
+    ];
+    if (arProps.bed) keepOut.push({ x: arProps.bed.x, z: arProps.bed.z, r: bedRadius() + 0.05 });
+    if (arProps.bowl) keepOut.push({ x: arProps.bowl.x, z: arProps.bowl.z, r: bowlRadius() + 0.05 });
     let n = 0;
-    map.forEachObstacle(2.4, (x, z, top) => {
+    const base = map.planeY;
+    map.forEachOccluder(2.4, keepOut, (x, z, top) => {
       if (n >= MAX_BOXES) return;
-      s.m.makeScale(map.cell * 1.02, top, map.cell * 1.02).setPosition(x, 0, z);
+      // 실제 물체보다 살짝 작게 (경계에서 펫이 먼저 잘려 보이지 않도록)
+      s.m.makeScale(map.cell * 0.96, Math.max(0.01, top - 0.015), map.cell * 0.96).setPosition(x, base, z);
       mesh.setMatrixAt(n++, s.m);
     });
     mesh.count = n;
